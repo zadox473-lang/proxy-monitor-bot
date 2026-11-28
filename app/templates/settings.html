@@ -1,0 +1,35 @@
+{% extends "base.html" %}{% block body %}
+<h1>Settings</h1>
+
+<div class="card"><h2>🔑 API keys <span class="mut">(key pehle test hoti hai, tabhi save)</span></h2>
+{% for name,label,cost,on in [('socialcrawl','SocialCrawl','test = 1 credit',sc),('hasdata','HasData','test = ~10 credits',hd)] %}
+<form method="post" action="/settings/key/{{name}}" class="row"><input type="hidden" name="csrf" value="{{csrf}}">
+<b style="width:110px">{{label}}</b><input name="key" type="password" placeholder="{{'saved ✅ — paste new key to replace' if on else 'paste API key'}}" style="flex:1;min-width:220px" required>
+<button class="g">Test &amp; Save</button><span class="mut">{{cost}}</span></form>
+{% if on %}<form method="post" action="/settings/key/{{name}}/remove" class="inline"><input type="hidden" name="csrf" value="{{csrf}}"><button class="r">Remove {{label}} key</button></form>{% endif %}
+{% endfor %}
+<p class="mut">Confirmation order: SocialCrawl (1 credit) → HasData (10 credits). TikTok/Facebook/Reel/Story checks use SocialCrawl.</p></div>
+
+<div class="card"><h2>⏱ Check intervals</h2>
+<form method="post" action="/settings/intervals"><input type="hidden" name="csrf" value="{{csrf}}">
+<table>{% for i in ivs %}<tr><td>{{i.label}}</td><td>
+{% set hr = (i.mins % 60 == 0 and i.mins >= 60) %}
+<input type="number" step="1" min="1" name="{{i.key}}" value="{{ (i.mins//60) if hr else i.mins }}">
+<select name="{{i.key}}.unit"><option value="min" {{'' if hr else 'selected'}}>minutes</option><option value="hr" {{'selected' if hr}}>hours</option></select></td></tr>{% endfor %}</table>
+<p class="mut">⚠️ Story check = 5 SocialCrawl credits per call. 15 min interval ≈ 480 credits/day per story handle.</p>
+<button>Save intervals</button></form></div>
+
+<div class="card"><h2>⚙️ General</h2>
+<form method="post" action="/settings/general">
+<input type="hidden" name="csrf" value="{{csrf}}">
+<div class="row"><label>Consecutive fails before alert <input type="number" name="consecutive_fails" value="{{consecutive}}" min="1" max="10"></label>
+<label>Re-check after a fail (seconds) <input type="number" name="fail_retry_seconds" value="{{retry}}"></label></div>
+<div class="row"><label>Watch banned accounts every (min) <input type="number" name="recovery_minutes" value="{{recovery}}"></label>
+<label>Parallel checks <input type="number" name="concurrency" value="{{conc}}"></label>
+<label>Proxy auto-test every (min, 0=off) <input type="number" name="proxy_autotest_minutes" value="{{autotest}}"></label></div>
+<div class="row"><label>Timezone <input name="timezone" value="{{tz}}"></label></div>
+<div class="row"><label style="flex:1">Private Instagram API URL <input class="w" name="private_api_url" value="{{priv_url}}"></label></div>
+<div class="row"><label><input type="checkbox" name="private_api_use_proxy" {{'checked' if priv_proxy}}> Private API calls proxy se bhejo (dead proxy pe auto direct fallback)</label></div>
+<button>Save</button></form>
+<form method="post" action="/settings/private/test" style="margin-top:10px"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="private_api_url" value="{{priv_url}}"><button class="n">Test private API</button></form></div>
+{% endblock %}

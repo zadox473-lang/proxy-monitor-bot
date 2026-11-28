@@ -1,0 +1,16 @@
+{% extends "base.html" %}{% block body %}
+<h1>Proxies <span class="pill ok">{{st.alive}} alive</span> <span class="pill bad">{{st.dead}} dead</span> <span class="pill">{{st.total}} total</span></h1>
+<div class="card"><h2>Upload proxy.txt</h2>
+<form method="post" action="/proxies/upload" enctype="multipart/form-data"><input type="hidden" name="csrf" value="{{csrf}}">
+<p><input type="file" name="file" accept=".txt"></p>
+<p><textarea name="text" placeholder="ya yahan paste karo, ek line = ek proxy&#10;ip:port&#10;user:pass@ip:port&#10;ip:port:user:pass&#10;socks5://user:pass@ip:port"></textarea></p>
+<button class="g">Upload &amp; Test</button></form>
+<div class="row" style="margin-top:12px">
+<form method="post" action="/proxies/test"><input type="hidden" name="csrf" value="{{csrf}}"><button>Test all now</button></form>
+<form method="post" action="/proxies/purge"><input type="hidden" name="csrf" value="{{csrf}}"><button class="r">Delete all dead</button></form></div></div>
+<div class="card"><table><tr><th>Proxy</th><th>Status</th><th>Latency</th><th>OK / Fail</th><th>Last check</th><th>Error</th><th></th></tr>
+{% for p in rows %}<tr><td><code>{{mask(p.url)}}</code></td><td><span class="pill {{'ok' if p.alive else 'bad'}}">{{'alive' if p.alive else 'dead'}}</span></td>
+<td>{{ (p.latency|int ~ ' ms') if p.latency else '-' }}</td><td>{{p.ok}} / {{p.fail}}</td><td>{{fmt_dt(p.last_check)}}</td><td class="mut">{{p.last_error or ''}}</td>
+<td><form method="post" action="/proxies/{{p.id}}/delete"><input type="hidden" name="csrf" value="{{csrf}}"><button class="r">✕</button></form></td></tr>
+{% else %}<tr><td colspan="7" class="mut">No proxies uploaded</td></tr>{% endfor %}</table></div>
+{% endblock %}

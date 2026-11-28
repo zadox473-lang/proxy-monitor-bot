@@ -1,0 +1,17 @@
+{% extends "base.html" %}{% block body %}
+<h1>Watchlist <span class="pill">{{rows|length}}</span></h1>
+<form class="row" method="get"><select name="platform"><option value="">All platforms</option>{% for p in PLATFORM %}<option value="{{p}}" {{'selected' if f_platform==p}}>{{p}}</option>{% endfor %}</select>
+<select name="status"><option value="">All status</option>{% for s in STATUS_EMOJI %}<option value="{{s}}" {{'selected' if f_status==s}}>{{s}}</option>{% endfor %}</select><button class="n">Filter</button></form>
+<div class="card"><table><tr><th>Target</th><th>Owner</th><th>Status</th><th>Info</th><th>Added</th><th>Last check</th><th></th></tr>
+{% for t in rows %}<tr>
+<td>{{PLATFORM[t.platform][0]}} <b>{{TYPE_LABEL[t.ttype]}}</b><br><span class="mut">{{t.value[:48]}}</span></td>
+<td>{{ '@' ~ t.owner if t.owner else t.owner_id }}</td>
+<td>{{STATUS_EMOJI.get(t.status,'•')}} {{t.status}}{% if t.paused %} ⏸{% endif %}{% if t.fails %}<br><span class="pill warn">{{t.fails}} fail</span>{% endif %}</td>
+<td class="mut">{% if t.followers is not none %}👥 {{fmt_num(t.followers)}}{% endif %}{% if t.ttype=='story' and t.status=='active' %} ⏳ {{story_left(t)}}{% endif %}</td>
+<td>{{fmt_dt(t.added_at)}}</td><td>{{fmt_dt(t.last_check_at)}}</td>
+<td style="white-space:nowrap">
+<form method="post" action="/watchlist/{{t.id}}/recheck" class="inline"><input type="hidden" name="csrf" value="{{csrf}}"><button title="Recheck">🔄</button></form>
+<form method="post" action="/watchlist/{{t.id}}/toggle" class="inline"><input type="hidden" name="csrf" value="{{csrf}}"><button class="n">{{'▶' if t.paused else '⏸'}}</button></form>
+<form method="post" action="/watchlist/{{t.id}}/remove" class="inline" onsubmit="return confirm('Remove?')"><input type="hidden" name="csrf" value="{{csrf}}"><button class="r">✕</button></form></td></tr>
+{% else %}<tr><td colspan="7" class="mut">Empty</td></tr>{% endfor %}</table></div>
+{% endblock %}

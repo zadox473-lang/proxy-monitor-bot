@@ -1,0 +1,14 @@
+# /etc/systemd/system/social-monitor.service   (edit paths/user)
+[Unit]
+Description=Social Monitor bot
+After=network-online.target
+
+[Service]
+WorkingDirectory=/opt/social_monitor
+ExecStart=/opt/social_monitor/venv/bin/python main.py
+Restart=always
+RestartSec=5
+User=monitor
+
+[Install]
+WantedBy=multi-user.target

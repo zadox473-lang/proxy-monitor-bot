@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Social Monitor — Admin</title>
+<style>
+:root{--bg:#0f1115;--card:#171a21;--line:#262b36;--tx:#e6e8ee;--mut:#8b93a5;--pri:#3b82f6;--ok:#22c55e;--bad:#ef4444;--warn:#f59e0b}
+@media (prefers-color-scheme:light){:root{--bg:#f4f5f8;--card:#fff;--line:#e2e5ec;--tx:#171a21;--mut:#667085}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--tx);font:15px/1.5 system-ui,Segoe UI,Roboto,sans-serif}
+nav{display:flex;gap:4px;flex-wrap:wrap;padding:10px 16px;background:var(--card);border-bottom:1px solid var(--line);align-items:center}
+nav a{color:var(--mut);text-decoration:none;padding:6px 12px;border-radius:8px}nav a.on,nav a:hover{background:var(--line);color:var(--tx)}
+nav .sp{flex:1}main{max-width:1100px;margin:0 auto;padding:20px 16px}
+h1{font-size:22px;margin:0 0 16px}h2{font-size:16px;margin:0 0 12px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;margin-bottom:16px;overflow-x:auto}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px}
+.stat{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px}.stat b{font-size:24px;display:block}.stat span{color:var(--mut);font-size:13px}
+table{width:100%;border-collapse:collapse;font-size:14px}th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--line);vertical-align:middle}th{color:var(--mut);font-weight:500}
+input,select,textarea{background:var(--bg);color:var(--tx);border:1px solid var(--line);border-radius:8px;padding:8px 10px;font:inherit;max-width:100%}
+input[type=number]{width:90px}input.w{width:100%}textarea{width:100%;min-height:110px;font-family:monospace}
+button{background:var(--pri);color:#fff;border:0;border-radius:8px;padding:8px 14px;font:inherit;cursor:pointer}
+button.g{background:var(--ok)}button.r{background:var(--bad)}button.n{background:var(--line);color:var(--tx)}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:10px}
+.msg{padding:10px 14px;border-radius:8px;margin-bottom:14px}.msg.ok{background:#22c55e22;border:1px solid var(--ok)}.msg.err{background:#ef444422;border:1px solid var(--bad)}
+.pill{display:inline-block;padding:1px 9px;border-radius:99px;font-size:12px;background:var(--line)}.pill.ok{background:#22c55e33;color:var(--ok)}.pill.bad{background:#ef444433;color:var(--bad)}.pill.warn{background:#f59e0b33;color:var(--warn)}
+.mut{color:var(--mut)}code{background:var(--line);padding:1px 6px;border-radius:5px}form.inline{display:inline}
+</style></head><body>
+{% if page != 'login' %}
+<nav>
+{% for href,label,key in [('/','Dashboard','dashboard'),('/watchlist','Watchlist','watchlist'),('/settings','Settings','settings'),('/proxies','Proxies','proxies'),('/userbot','Userbot','userbot'),('/users','Users','users')] %}
+<a href="{{href}}" class="{{'on' if page==key}}">{{label}}</a>{% endfor %}
+<span class="sp"></span>
+<form method="post" action="/logout"><input type="hidden" name="csrf" value="{{csrf}}"><button class="n">Logout</button></form>
+</nav>{% endif %}
+<main>
+{% if ok %}<div class="msg ok">{{ok}}</div>{% endif %}{% if err %}<div class="msg err">{{err}}</div>{% endif %}
+{% block body %}{% endblock %}
+</main></body></html>

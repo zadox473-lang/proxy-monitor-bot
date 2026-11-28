@@ -1,0 +1,210 @@
+"""Telegram message texts (HTML). Pure functions, no aiogram import."""
+from __future__ import annotations
+
+import json
+import time
+
+from .providers import Outcome
+from .util import esc, fmt_dt, fmt_duration, fmt_num
+
+PLATFORM = {
+    "instagram": ("📸", "Instagram"), "facebook": ("📘", "Facebook"),
+    "tiktok": ("🎵", "TikTok"), "telegram": ("✈️", "Telegram"),
+}
+TYPE_LABEL = {"account": "Account", "reel": "Reel", "story": "Story", "channel": "Channel"}
+SOURCE_LABEL = {"private_api": "Proxy Api", "socialcrawl": "SocialCrawl", "hasdata": "HasData",
+                "userbot": "Userbot", "timer": "Timer"}
+STATUS_EMOJI = {"active": "🟢", "banned": "🔴", "private": "🔒", "inaccessible": "⛔", "restricted": "⚠️",
+                "deleted": "🗑", "removed_early": "🗑", "expired": "⌛"}
+
+
+def _src(o: Outcome | None) -> str:
+    if not o or not o.source:
+        return "API"
+    base = o.source.split(" ")[0]
+    return SOURCE_LABEL.get(base, o.source) + (" (unconfirmed)" if "unconfirmed" in o.source else "")
+
+
+def _head(t: dict) -> str:
+    e, name = PLATFORM.get(t["platform"], ("🔔", t["platform"].title()))
+    return f"{e} {name} {TYPE_LABEL.get(t['ttype'], t['ttype'].title())}"
+
+
+def _meta(t: dict) -> dict:
+    try:
+        return json.loads(t.get("meta") or "{}")
+    except Exception:
+        return {}
+
+
+def story_left(t: dict) -> str | None:
+    if t["ttype"] != "story":
+        return None
+    left = _meta(t).get("expires_at", 0) - time.time()
+    return fmt_duration(left) if left > 0 else "expired"
+
+
+def _details(t: dict, d: dict | None = None) -> list[str]:
+    """Detail lines from fresh data `d` or the last stored snapshot."""
+    snap = {}
+    try:
+        snap = json.loads(t.get("snapshot") or "{}")
+    except Exception:
+        pass
+    d = {**snap, **(d or {})}
+    ty, meta = t["ttype"], _meta(t)
+    L: list[str] = []
+    if ty == "account":
+        L.append(f"<b>Username:</b> @{esc(d.get('username') or t['norm'])}" if t["platform"] != "facebook"
+                 else f"<b>Page/Profile:</b> {esc(t['value'])}")
+        if t.get("display_name") or d.get("full_name"):
+            L.append(f"<b>Full Name:</b> {esc(d.get('full_name') or t.get('display_name'))}")
+        fol = d.get("followers", t.get("followers"))
+        if fol is not None:
+            L.append(f"<b>Followers:</b> {fmt_num(fol)}")
+        fing = d.get("following", t.get("following"))
+        if fing is not None:
+            L.append(f"<b>Following:</b> {fmt_num(fing)}")
+        posts = d.get("posts", t.get("posts"))
+        if posts is not None:
+            L.append(f"<b>{'Videos' if t['platform'] == 'tiktok' else 'Posts'}:</b> {fmt_num(posts)}")
+        if d.get("likes") is not None:
+            L.append(f"<b>Likes:</b> {fmt_num(d['likes'])}")
+        if d.get("private") is not None:
+            L.append(f"<b>Private:</b> {'Yes' if d['private'] else 'No'}")
+        if d.get("verified"):
+            L.append("<b>Verified:</b> Yes ✔️")
+    elif ty == "channel":
+        L.append(f"<b>Channel:</b> {esc(d.get('title') or t.get('display_name') or t['value'])}")
+        if d.get("username") or t["norm"][0] != "+":
+            L.append(f"<b>Username:</b> @{esc(d.get('username') or t['norm'])}")
+        if d.get("subscribers") is not None:
+            L.append(f"<b>Subscribers:</b> {fmt_num(d['subscribers'])}")
+    elif ty == "story":
+        L.append(f"<b>Story by:</b> @{esc(meta.get('handle'))}")
+        L.append(f"<b>Posted:</b> {fmt_dt(meta.get('posted_at'))}" + (" <i>(estimated)</i>" if meta.get("estimated") else ""))
+        L.append(f"<b>Expires:</b> {fmt_dt(meta.get('expires_at'))}")
+    else:  # reel / video
+        L.append(f"<b>Link:</b> {esc(t['value'])}")
+        if d.get("owner"):
+            L.append(f"<b>Owner:</b> {esc(d['owner'])}")
+    return L
+
+
+def build_added(t: dict, o: Outcome | None, interval_min: int) -> str:
+    L = ["🚨 <b>Account Details:</b>" if t["ttype"] == "account" else f"🚨 <b>{TYPE_LABEL.get(t['ttype'], '')} Details:</b>",
+         f"<b>SocialMedia:</b> {_head(t)}", ""]
+    L += _details(t, o.data if o else None)
+    left = story_left(t)
+    if left:
+        L.append(f"<b>⏳ Time left:</b> {left}")
+    L += ["", "Added to Watchlist ✅",
+          f"<i>Details By {_src(o)}</i>",
+          f"<i>Check interval: every {interval_min} min • Added: {fmt_dt(t['added_at'])}</i>"]
+    return "\n".join(L)
+
+
+_DOWN_TITLE = {
+    ("account", "banned"): ("🚫 ACCOUNT BANNED", "Profile not found — banned, deleted or username changed"),
+    ("account", "private"): ("🔒 ACCOUNT WENT PRIVATE", "Profile exists but is now private"),
+    ("account", "inaccessible"): ("⛔ ACCOUNT NOT ACCESSIBLE", ""),
+    ("account", "restricted"): ("⚠️ ACCOUNT RESTRICTED", ""),
+    ("reel", "deleted"): ("🗑 CONTENT REMOVED", "Reel/video not available any more"),
+    ("story", "removed_early"): ("🗑 STORY REMOVED EARLY", "Story disappeared before its 24h were over"),
+    ("story", "expired"): ("⌛ STORY EXPIRED", "24 hours completed — natural expiry (not a ban)"),
+    ("channel", "banned"): ("🚫 CHANNEL NOT FOUND", "Channel banned / deleted / username changed"),
+    ("channel", "inaccessible"): ("⛔ CHANNEL NOT ACCESSIBLE", "Private or banned for the userbot"),
+    ("channel", "restricted"): ("⚠️ CHANNEL RESTRICTED", "Telegram applied a restriction"),
+}
+
+
+def build_down(t: dict, o: Outcome | None, extra: dict) -> str:
+    status = extra["new_status"]
+    title, sub = _DOWN_TITLE.get((t["ttype"], status), (f"🚨 {status.upper()}", ""))
+    det = t["status_changed_at"] or time.time()
+    L = [f"<b>{title}</b>", f"{_head(t)}", ""]
+    if sub:
+        L += [f"<i>{sub}</i>", ""]
+    L += _details(t)
+    L += ["", f"⏱ <b>Time Frame:</b> {fmt_duration(det - t['added_at'])}",
+          f"👁 <b>Added to Watchlist:</b> {fmt_dt(t['added_at'])}",
+          f"🚨 <b>Detected At:</b> {fmt_dt(det)}"]
+    meta = _meta(t)
+    if t["ttype"] == "story":
+        live = det - meta.get("posted_at", t["added_at"])
+        if status == "removed_early":
+            L.append(f"📖 <b>Story was live for:</b> {fmt_duration(live)}")
+            L.append(f"⏳ <b>Time that was still left:</b> {fmt_duration(meta.get('expires_at', det) - det)}")
+    if extra.get("fails"):
+        L.append(f"🔁 <b>Confirmed after:</b> {extra['fails']} consecutive fails")
+    L.append(f"🔎 <b>Source:</b> {_src(o)}" + (f" — <i>{esc(o.detail)}</i>" if o and o.detail else ""))
+    return "\n".join(L)
+
+
+def build_back_online(t: dict, o: Outcome | None, extra: dict) -> str:
+    L = ["<b>✅ BACK ONLINE</b>", _head(t), ""]
+    L += _details(t, o.data if o else None)
+    L += ["", f"⏱ <b>Was down for:</b> {fmt_duration(extra.get('downtime'))}",
+          f"↩️ <b>Previous state:</b> {esc(extra.get('was'))}",
+          f"🔎 <b>Source:</b> {_src(o)}"]
+    return "\n".join(L)
+
+
+def build_changed(t: dict, o: Outcome | None, extra: dict) -> str:
+    L = ["<b>🔔 PROFILE CHANGE</b>", _head(t), ""] + extra["changes"] + [""] + _details(t, o.data if o else None)
+    return "\n".join(L)
+
+
+def build_event(t: dict, event: str, o: Outcome | None, extra: dict) -> str:
+    return {"down": build_down, "back_online": build_back_online, "changed": build_changed}[event](t, o, extra)
+
+
+def build_target_detail(t: dict) -> str:
+    st = t["status"]
+    emoji = STATUS_EMOJI.get(st, "🟡")
+    if t["paused"]:
+        emoji, st = "⏸", "paused"
+    elif t["fails"] and st == "active":
+        emoji = "🟡"
+    L = [f"📋 <b>Target Details</b>", _head(t), ""]
+    L += _details(t)
+    L += ["", f"<b>Status:</b> {emoji} {esc(st.replace('_', ' ').title())}"
+          + (f" <i>(suspect {t['fails']} fail)</i>" if t["fails"] and st == "active" else "")]
+    left = story_left(t)
+    if left:
+        L.append(f"<b>⏳ Story time left:</b> {left}")
+    L += [f"<b>Added:</b> {fmt_dt(t['added_at'])}",
+          f"<b>Watching since:</b> {fmt_duration(time.time() - t['added_at'])}",
+          f"<b>Last check:</b> {fmt_dt(t['last_check_at'])}"]
+    if t["status_changed_at"] and st not in ("active", "paused"):
+        L.append(f"<b>Status changed:</b> {fmt_dt(t['status_changed_at'])}")
+    return "\n".join(L)
+
+
+def build_list_line(t: dict) -> str:
+    st = "paused" if t["paused"] else t["status"]
+    e = "⏸" if t["paused"] else ("🟡" if t["fails"] and st == "active" else STATUS_EMOJI.get(st, "🟡"))
+    pe = PLATFORM.get(t["platform"], ("🔔", ""))[0]
+    left = story_left(t)
+    tail = f" ⏳{left}" if left and left != "expired" and not t["paused"] and st == "active" else ""
+    name = t["value"] if t["ttype"] in ("account", "channel") else _short(t)
+    return f"{e} {pe} {TYPE_LABEL.get(t['ttype'])[:1]} • {name[:28]}{tail}"
+
+
+def _short(t: dict) -> str:
+    m = _meta(t)
+    if t["ttype"] == "story":
+        return f"@{m.get('handle')} story"
+    return t["norm"][-24:] if t["platform"] != "instagram" else t["norm"]
+
+
+def build_history(rows: list[dict]) -> str:
+    if not rows:
+        return "📜 History khali hai."
+    ic = {"ok": "✅", "gone": "❌", "suspect": "❓", "private": "🔒", "error": "⚠️", "expired": "⌛",
+          "inaccessible": "⛔", "restricted": "⚠️"}
+    L = ["📜 <b>Last checks</b>", ""]
+    for r in rows:
+        L.append(f"{ic.get(r['kind'], '•')} {fmt_dt(r['ts'])} — {esc(r['kind'])}"
+                 + (f" <i>({esc(r['detail'])[:60]})</i>" if r["detail"] else ""))
+    return "\n".join(L)

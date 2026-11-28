@@ -1,0 +1,609 @@
+"""Admin panel INSIDE the Telegram bot (admin only).
+
+Intervals • General settings • API keys (tested before saving) • Proxies (upload .txt) •
+Userbot OTP login • Users/access • All targets • Dashboard
+"""
+from __future__ import annotations
+
+import logging
+import re
+import time
+
+from aiogram import BaseMiddleware, F, Router
+from aiogram.filters import Command
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import CallbackQuery, Message
+
+from . import keyboards as K
+from . import notify as N
+from . import providers
+from .bot import Access, ctx, safe_edit
+from .config import cfg
+from .engine import DEFAULT_IV
+from .notify import PLATFORM, TYPE_LABEL
+from .util import esc, fmt_dt, set_tz
+
+log = logging.getLogger(__name__)
+router = Router()
+
+
+class AdminOnly(BaseMiddleware):
+    async def __call__(self, handler, event, data):
+        user = data.get("user")
+        if not user or not user["is_admin"]:
+            if isinstance(event, CallbackQuery):
+                await event.answer("Admin only", show_alert=True)
+            return
+        return await handler(event, data)
+
+
+for _obs in (router.message, router.callback_query):
+    _obs.middleware(Access())
+    _obs.middleware(AdminOnly())
+
+
+class A(StatesGroup):
+    interval = State()
+    general = State()
+    purl = State()
+    tz = State()
+    key = State()
+    proxy = State()
+    ub_id = State()
+    ub_hash = State()
+    ub_phone = State()
+    ub_code = State()
+    ub_pass = State()
+    user_add = State()
+
+
+IV = list(DEFAULT_IV)                                   # [(platform, ttype), ...]
+GEN = [  # key, label, lo, hi, default
+    ("consecutive_fails", "Alert se pehle lagatar fails", 1, 10, 2),
+    ("fail_retry_seconds", "Fail ke baad recheck (seconds)", 10, 3600, 60),
+    ("recovery_minutes", "Banned account recheck (min)", 1, 1440, 30),
+    ("concurrency", "Parallel checks", 1, 30, 5),
+    ("proxy_autotest_minutes", "Proxy auto-test (min, 0=off)", 0, 1440, 30),
+]
+KEYS = {"socialcrawl": "SocialCrawl", "hasdata": "HasData"}
+
+
+# ------------------------------------------------------------------ pure helpers (unit-tested)
+def parse_interval(text: str) -> int | None:
+    """'5' / '30m' / '2h' / '1.5 hours' -> minutes (1 .. 10080) or None"""
+    m = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*(m|min|mins|minute|minutes|h|hr|hrs|hour|hours)?\s*", (text or "").lower())
+    if not m:
+        return None
+    mins = float(m.group(1)) * (60 if (m.group(2) or "m").startswith("h") else 1)
+    mins = int(round(mins))
+    return mins if 1 <= mins <= 7 * 24 * 60 else None
+
+
+def fmt_min(m: int) -> str:
+    return f"{m // 60}h" if m >= 60 and m % 60 == 0 else f"{m} min"
+
+
+def parse_phone(text: str) -> str | None:
+    d = re.sub(r"[\s\-()]", "", text or "")
+    d = d if d.startswith("+") else "+" + d
+    return d if re.fullmatch(r"\+\d{8,15}", d) else None
+
+
+async def _del(m: Message) -> None:
+    """Delete the user's message (keys / codes / passwords must not stay in chat)."""
+    try:
+        await m.delete()
+    except Exception:
+        pass
+
+
+def _back(to: str = "ad:home") -> object:
+    return K.kb([K.B("« Admin Panel", to)])
+
+
+# ------------------------------------------------------------------ home / dashboard
+def home_kb():
+    return K.kb([K.B("📊 Dashboard", "ad:dash", "primary"), K.B("📋 All Targets", "ad:wl:0", "primary")],
+                [K.B("⏱ Intervals", "ad:iv"), K.B("⚙️ General", "ad:gen")],
+                [K.B("🔑 API Keys", "ad:keys", "success"), K.B("🌐 Proxies", "ad:px")],
+                [K.B("🤖 Userbot (Telegram)", "ad:ub"), K.B("👥 Users", "ad:us")],
+                [K.BACK()])
+
+
+@router.message(Command("admin"))
+async def cmd_admin(m: Message, state: FSMContext):
+    await state.clear()
+    await m.answer("🛠 <b>Admin Panel</b>", reply_markup=home_kb())
+
+
+@router.callback_query(F.data == "ad:home")
+async def cb_home(c: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await safe_edit(c.message, "🛠 <b>Admin Panel</b>\n\nKya set karna hai?", home_kb())
+    await c.answer()
+
+
+@router.callback_query(F.data == "ad:dash")
+async def cb_dash(c: CallbackQuery):
+    db = ctx.db
+    by = await db.q("SELECT status, COUNT(*) n FROM targets GROUP BY status")
+    px = await ctx.engine.proxies.stats()
+    ub = await ctx.engine.userbot.status()
+    err = await db.q("SELECT h.*, t.value FROM history h JOIN targets t ON t.id=h.target_id "
+                     "WHERE h.kind='error' ORDER BY h.id DESC LIMIT 3")
+    L = ["📊 <b>Dashboard</b>", "",
+         f"🎯 Targets: <b>{await db.scalar('SELECT COUNT(*) FROM targets')}</b>   👥 Users: <b>{await db.scalar('SELECT COUNT(*) FROM users WHERE is_allowed=1')}</b>"]
+    L += [f"{N.STATUS_EMOJI.get(r['status'], '•')} {r['status'].replace('_', ' ')}: {r['n']}" for r in by]
+    L += ["", f"🌐 Proxies: {px['alive']} alive / {px['dead']} dead",
+          f"🔑 SocialCrawl: {'✅' if await db.sget('key_socialcrawl') else '❌'}   HasData: {'✅' if await db.sget('key_hasdata') else '❌'}",
+          f"🤖 Userbot: {'✅ ' + esc(ub.get('name', '')) if ub.get('logged_in') else '❌ login nahi'}"]
+    if err:
+        L += ["", "⚠️ <b>Recent errors</b>"] + [f"• {esc(e['value'][:24])}: {esc((e['detail'] or '')[:60])}" for e in err]
+    await safe_edit(c.message, "\n".join(L), K.kb([K.B("🔄 Refresh", "ad:dash", "primary")], [K.B("« Admin Panel", "ad:home")]))
+    await c.answer()
+
+
+# ------------------------------------------------------------------ intervals
+async def view_intervals():
+    rows = []
+    for i, (p, ty) in enumerate(IV):
+        mins = await ctx.db.sget_int(f"iv.{p}.{ty}", DEFAULT_IV[(p, ty)])
+        rows.append([K.B(f"{PLATFORM[p][0]} {PLATFORM[p][1]} {TYPE_LABEL[ty]}  →  {fmt_min(mins)}", f"ad:i:{i}")])
+    rows.append([K.B("« Admin Panel", "ad:home")])
+    text = ("⏱ <b>Check Intervals</b>\n\nJis ka time badalna hai us pe tap karo.\n"
+            "<i>⚠️ Story check = 5 SocialCrawl credits per call.</i>")
+    return text, K.kb(*rows)
+
+
+@router.callback_query(F.data == "ad:iv")
+async def cb_iv(c: CallbackQuery, state: FSMContext):
+    await state.clear()
+    text, kb = await view_intervals()
+    await safe_edit(c.message, text, kb)
+    await c.answer()
+
+
+@router.callback_query(F.data.startswith("ad:i:"))
+async def cb_iv_pick(c: CallbackQuery, state: FSMContext):
+    i = int(c.data.split(":")[2])
+    p, ty = IV[i]
+    await state.set_state(A.interval)
+    await state.update_data(idx=i)
+    await safe_edit(c.message, f"⏱ <b>{PLATFORM[p][1]} {TYPE_LABEL[ty]}</b>\n\nNaya interval bhejo:\n"
+                    "<code>5</code> ya <code>5m</code> = 5 minute\n<code>2h</code> = 2 ghante\n<code>1.5h</code> = 90 minute\n\n<i>Minimum 1 minute.</i>",
+                    _back("ad:iv"))
+    await c.answer()
+
+
+@router.message(A.interval, F.text)
+async def got_interval(m: Message, state: FSMContext):
+    mins = parse_interval(m.text)
+    if mins is None:
+        return await m.answer("❌ Samajh nahi aaya. Example: <code>5</code>, <code>30m</code>, <code>2h</code>", reply_markup=_back("ad:iv"))
+    p, ty = IV[(await state.get_data())["idx"]]
+    await ctx.db.sset(f"iv.{p}.{ty}", str(mins))
+    await ctx.db.x("UPDATE targets SET next_check_at=? WHERE platform=? AND ttype=? AND is_active=1", (int(time.time()), p, ty))
+    await state.clear()
+    text, kb = await view_intervals()
+    await m.answer(f"✅ {PLATFORM[p][1]} {TYPE_LABEL[ty]} = <b>{fmt_min(mins)}</b>\n\n" + text, reply_markup=kb)
+
+
+# ------------------------------------------------------------------ general settings
+async def view_general():
+    db = ctx.db
+    rows, L = [], ["⚙️ <b>General Settings</b>", ""]
+    for i, (key, label, lo, hi, d) in enumerate(GEN):
+        v = await db.sget_int(key, d)
+        L.append(f"• {label}: <b>{v}</b>")
+        rows.append([K.B(f"{label}: {v}", f"ad:g:{i}")])
+    url = await db.sget("private_api_url", cfg.PRIVATE_IG_API) or "(not set)"
+    use_px = await db.sget("private_api_use_proxy", "0") == "1"
+    tz = await db.sget("timezone", cfg.TIMEZONE)
+    L += [f"• Private API: <code>{esc(url)}</code>", f"• Private API via proxy: <b>{'ON' if use_px else 'OFF'}</b>", f"• Timezone: <b>{esc(tz)}</b>"]
+    rows += [[K.B("🔗 Private API URL", "ad:purl"), K.B("🧪 Test API", "ad:ptest", "primary")],
+             [K.B(f"Private API proxy: {'ON ✅' if use_px else 'OFF'}", "ad:pprox", "success" if use_px else None)],
+             [K.B(f"🕒 Timezone: {tz}", "ad:tz")], [K.B("« Admin Panel", "ad:home")]]
+    return "\n".join(L), K.kb(*rows)
+
+
+@router.callback_query(F.data == "ad:gen")
+async def cb_gen(c: CallbackQuery, state: FSMContext):
+    await state.clear()
+    text, kb = await view_general()
+    await safe_edit(c.message, text, kb)
+    await c.answer()
+
+
+@router.callback_query(F.data.startswith("ad:g:"))
+async def cb_gen_pick(c: CallbackQuery, state: FSMContext):
+    i = int(c.data.split(":")[2])
+    key, label, lo, hi, d = GEN[i]
+    await state.set_state(A.general)
+    await state.update_data(idx=i)
+    await safe_edit(c.message, f"⚙️ <b>{label}</b>\n\nNumber bhejo ({lo} se {hi}):", _back("ad:gen"))
+    await c.answer()
+
+
+@router.message(A.general, F.text)
+async def got_general(m: Message, state: FSMContext):
+    key, label, lo, hi, d = GEN[(await state.get_data())["idx"]]
+    if not m.text.strip().isdigit() or not lo <= int(m.text) <= hi:
+        return await m.answer(f"❌ {lo} se {hi} ke beech number bhejo.", reply_markup=_back("ad:gen"))
+    await ctx.db.sset(key, str(int(m.text)))
+    await state.clear()
+    text, kb = await view_general()
+    await m.answer(f"✅ {label} = <b>{int(m.text)}</b>\n\n" + text, reply_markup=kb)
+
+
+@router.callback_query(F.data == "ad:pprox")
+async def cb_pprox(c: CallbackQuery):
+    cur = await ctx.db.sget("private_api_use_proxy", "0") == "1"
+    await ctx.db.sset("private_api_use_proxy", "0" if cur else "1")
+    text, kb = await view_general()
+    await safe_edit(c.message, text, kb)
+    await c.answer("OFF" if cur else "ON")
+
+
+@router.callback_query(F.data == "ad:ptest")
+async def cb_ptest(c: CallbackQuery):
+    await c.answer("Testing...")
+    url = await ctx.db.sget("private_api_url", cfg.PRIVATE_IG_API) or ""
+    ok, msg = await providers.test_private_api(url)
+    await safe_edit(c.message, f"🧪 <b>Private API test</b>\n\n{'✅' if ok else '❌'} {esc(msg)}", _back("ad:gen"))
+
+
+@router.callback_query(F.data == "ad:purl")
+async def cb_purl(c: CallbackQuery, state: FSMContext):
+    await state.set_state(A.purl)
+    await safe_edit(c.message, "🔗 Private Instagram API ka URL bhejo (bina <code>?username=</code> ke)\n"
+                    "Example: <code>http://54.66.254.41:5000/api/instagram</code>", _back("ad:gen"))
+    await c.answer()
+
+
+@router.message(A.purl, F.text)
+async def got_purl(m: Message, state: FSMContext):
+    url = m.text.strip().split("?")[0]
+    if not url.startswith(("http://", "https://")):
+        return await m.answer("❌ URL <code>http://</code> se shuru hona chahiye.", reply_markup=_back("ad:gen"))
+    await ctx.db.sset("private_api_url", url)
+    await state.clear()
+    ok, msg = await providers.test_private_api(url)
+    text, kb = await view_general()
+    await m.answer(f"✅ URL saved.\n🧪 Test: {'✅' if ok else '❌'} {esc(msg)}\n\n" + text, reply_markup=kb)
+
+
+@router.callback_query(F.data == "ad:tz")
+async def cb_tz(c: CallbackQuery, state: FSMContext):
+    await state.set_state(A.tz)
+    await safe_edit(c.message, "🕒 Timezone bhejo. Example: <code>Asia/Kolkata</code>", _back("ad:gen"))
+    await c.answer()
+
+
+@router.message(A.tz, F.text)
+async def got_tz(m: Message, state: FSMContext):
+    try:
+        from zoneinfo import ZoneInfo
+        ZoneInfo(m.text.strip())
+    except Exception:
+        return await m.answer("❌ Invalid timezone. Example: <code>Asia/Kolkata</code>", reply_markup=_back("ad:gen"))
+    await ctx.db.sset("timezone", m.text.strip())
+    set_tz(m.text.strip())
+    await state.clear()
+    text, kb = await view_general()
+    await m.answer("✅ Timezone saved\n\n" + text, reply_markup=kb)
+
+
+# ------------------------------------------------------------------ API keys (test first, save only if OK)
+async def view_keys():
+    rows, L = [], ["🔑 <b>API Keys</b>", "", "Key pehle <b>test</b> hoti hai, pass hone par hi save.",
+                   "<i>SocialCrawl test = 1 credit • HasData test ≈ 10 credits</i>", ""]
+    for name, label in KEYS.items():
+        on = bool(await ctx.db.sget(f"key_{name}"))
+        L.append(f"{'✅' if on else '❌'} {label}")
+        rows.append([K.B(f"{'🔄 Replace' if on else '➕ Add'} {label} key", f"ad:k:{name}", "success"),
+                     *([K.B("🗑", f"ad:kd:{name}", "danger")] if on else [])])
+    rows.append([K.B("« Admin Panel", "ad:home")])
+    return "\n".join(L), K.kb(*rows)
+
+
+@router.callback_query(F.data == "ad:keys")
+async def cb_keys(c: CallbackQuery, state: FSMContext):
+    await state.clear()
+    text, kb = await view_keys()
+    await safe_edit(c.message, text, kb)
+    await c.answer()
+
+
+@router.callback_query(F.data.startswith("ad:k:"))
+async def cb_key_pick(c: CallbackQuery, state: FSMContext):
+    name = c.data.split(":")[2]
+    await state.set_state(A.key)
+    await state.update_data(name=name)
+    await safe_edit(c.message, f"🔑 <b>{KEYS[name]}</b> API key bhejo.\n<i>Message test ke baad chat se delete ho jayega.</i>", _back("ad:keys"))
+    await c.answer()
+
+
+@router.message(A.key, F.text)
+async def got_key(m: Message, state: FSMContext):
+    name = (await state.get_data())["name"]
+    key = m.text.strip()
+    await _del(m)
+    wait = await m.answer(f"🧪 {KEYS[name]} key test ho rahi hai...")
+    ok, msg = await providers.test_key(name, key)
+    await state.clear()
+    if ok:
+        await ctx.db.sset(f"key_{name}", key)
+    text, kb = await view_keys()
+    await safe_edit(wait, (f"✅ {esc(msg)}\nKey saved.\n\n" if ok else f"❌ {esc(msg)}\n<b>Key SAVE nahi hui.</b>\n\n") + text, kb)
+
+
+@router.callback_query(F.data.startswith("ad:kd:"))
+async def cb_key_del(c: CallbackQuery):
+    await ctx.db.sset(f"key_{c.data.split(':')[2]}", None)
+    text, kb = await view_keys()
+    await safe_edit(c.message, text, kb)
+    await c.answer("Removed")
+
+
+# ------------------------------------------------------------------ proxies
+async def view_proxies():
+    st = await ctx.engine.proxies.stats()
+    rows = await ctx.db.q("SELECT url, alive, latency FROM proxies ORDER BY alive DESC, latency LIMIT 8")
+    from .proxies import mask
+    L = ["🌐 <b>Proxies</b>", "", f"✅ Alive: <b>{st['alive']}</b>   ❌ Dead: <b>{st['dead']}</b>   Total: {st['total']}", ""]
+    L += [f"{'🟢' if r['alive'] else '🔴'} <code>{esc(mask(r['url']))}</code> {int(r['latency'])}ms" if r["latency"] else
+          f"{'🟢' if r['alive'] else '🔴'} <code>{esc(mask(r['url']))}</code>" for r in rows]
+    if st["total"] > 8:
+        L.append(f"<i>... aur {st['total'] - 8}</i>")
+    kb = K.kb([K.B("📤 Upload proxy.txt", "ad:pxu", "success")],
+              [K.B("🧪 Test all", "ad:pxt", "primary"), K.B("🗑 Delete dead", "ad:pxd", "danger")],
+              [K.B("« Admin Panel", "ad:home")])
+    return "\n".join(L), kb
+
+
+@router.callback_query(F.data == "ad:px")
+async def cb_px(c: CallbackQuery, state: FSMContext):
+    await state.clear()
+    text, kb = await view_proxies()
+    await safe_edit(c.message, text, kb)
+    await c.answer()
+
+
+@router.callback_query(F.data == "ad:pxu")
+async def cb_pxu(c: CallbackQuery, state: FSMContext):
+    await state.set_state(A.proxy)
+    await safe_edit(c.message, "📤 <b>proxy.txt</b> file bhejo (ya proxies paste karo, ek line = ek proxy)\n\n"
+                    "<code>ip:port\nuser:pass@ip:port\nip:port:user:pass\nsocks5://user:pass@ip:port</code>", _back("ad:px"))
+    await c.answer()
+
+
+@router.message(A.proxy)
+async def got_proxies(m: Message, state: FSMContext):
+    text = m.text or ""
+    if m.document:
+        if (m.document.file_size or 0) > 2_000_000:
+            return await m.answer("❌ File 2MB se badi hai.", reply_markup=_back("ad:px"))
+        f = await ctx.bot.get_file(m.document.file_id)
+        buf = await ctx.bot.download_file(f.file_path)
+        text = buf.read().decode("utf-8", errors="ignore")
+    if not text.strip():
+        return await m.answer("❌ File/text khali hai.", reply_markup=_back("ad:px"))
+    await state.clear()
+    res = await ctx.engine.proxies.add_many(text)
+    wait = await m.answer(f"➕ Added {res['added']} • duplicate {res['duplicates']} • invalid {res['invalid']}\n🧪 Testing...")
+    t = await ctx.engine.proxies.test_all() if res["added"] else None
+    view, kb = await view_proxies()
+    await safe_edit(wait, (f"✅ Added {res['added']} • duplicate {res['duplicates']} • invalid {res['invalid']}\n"
+                           + (f"🧪 Tested: {t['alive']} alive / {t['dead']} dead\n\n" if t else "\n")) + view, kb)
+
+
+@router.callback_query(F.data == "ad:pxt")
+async def cb_pxt(c: CallbackQuery):
+    await c.answer("Testing...")
+    await safe_edit(c.message, "🧪 Saare proxies test ho rahe hain...")
+    t = await ctx.engine.proxies.test_all()
+    text, kb = await view_proxies()
+    await safe_edit(c.message, f"🧪 Tested {t['tested']}: {t['alive']} alive / {t['dead']} dead\n\n" + text, kb)
+
+
+@router.callback_query(F.data == "ad:pxd")
+async def cb_pxd(c: CallbackQuery):
+    n = await ctx.engine.proxies.purge_dead()
+    text, kb = await view_proxies()
+    await safe_edit(c.message, f"🗑 {n} dead proxies delete\n\n" + text, kb)
+    await c.answer()
+
+
+# ------------------------------------------------------------------ userbot login (OTP)
+async def view_userbot():
+    st = await ctx.engine.userbot.status()
+    if st.get("logged_in"):
+        text = (f"🤖 <b>Userbot</b>\n\n✅ Logged in: <b>{esc(st.get('name'))}</b>\n"
+                f"📱 {esc(st.get('phone'))}" + (f"  @{esc(st['username'])}" if st.get("username") else ""))
+        kb = K.kb([K.B("🚪 Logout", "ad:ubo", "danger")], [K.B("« Admin Panel", "ad:home")])
+    else:
+        text = "🤖 <b>Userbot</b>\n\n❌ Login nahi hai. Telegram channel monitoring ke liye login zaroori hai."
+        kb = K.kb([K.B("🔐 Login (OTP)", "ad:ubl", "success")], [K.B("« Admin Panel", "ad:home")])
+    return text, kb
+
+
+@router.callback_query(F.data == "ad:ub")
+async def cb_ub(c: CallbackQuery, state: FSMContext):
+    await state.clear()
+    text, kb = await view_userbot()
+    await safe_edit(c.message, text, kb)
+    await c.answer()
+
+
+@router.callback_query(F.data == "ad:ubo")
+async def cb_ub_out(c: CallbackQuery):
+    await ctx.engine.userbot.logout()
+    text, kb = await view_userbot()
+    await safe_edit(c.message, "🚪 Logged out.\n\n" + text, kb)
+    await c.answer()
+
+
+@router.callback_query(F.data == "ad:ubl")
+async def cb_ub_login(c: CallbackQuery, state: FSMContext):
+    api_id, api_hash = await ctx.db.sget("tg_api_id"), await ctx.db.sget("tg_api_hash")
+    if api_id and api_hash:
+        await state.set_state(A.ub_phone)
+        await state.update_data(api_id=api_id, api_hash=api_hash)
+        await safe_edit(c.message, "📱 Phone number bhejo (country code ke saath)\nExample: <code>+919876543210</code>", _back("ad:ub"))
+    else:
+        await state.set_state(A.ub_id)
+        await safe_edit(c.message, "🔐 <b>Userbot login</b>\n\nPehle <a href=\"https://my.telegram.org\">my.telegram.org</a> → "
+                        "API development tools se <b>api_id</b> lo.\n\n<b>api_id</b> bhejo (sirf number):", _back("ad:ub"))
+    await c.answer()
+
+
+@router.message(A.ub_id, F.text)
+async def got_ub_id(m: Message, state: FSMContext):
+    if not m.text.strip().isdigit():
+        return await m.answer("❌ api_id sirf number hota hai.", reply_markup=_back("ad:ub"))
+    await state.update_data(api_id=m.text.strip())
+    await state.set_state(A.ub_hash)
+    await m.answer("Ab <b>api_hash</b> bhejo (lambi string):", reply_markup=_back("ad:ub"))
+
+
+@router.message(A.ub_hash, F.text)
+async def got_ub_hash(m: Message, state: FSMContext):
+    h = m.text.strip()
+    await _del(m)
+    if not re.fullmatch(r"[0-9a-fA-F]{32}", h):
+        return await m.answer("❌ api_hash 32 characters ka hota hai (0-9, a-f). Dobara bhejo.", reply_markup=_back("ad:ub"))
+    await state.update_data(api_hash=h)
+    await state.set_state(A.ub_phone)
+    await m.answer("📱 Phone number bhejo (country code ke saath)\nExample: <code>+919876543210</code>", reply_markup=_back("ad:ub"))
+
+
+@router.message(A.ub_phone, F.text)
+async def got_ub_phone(m: Message, state: FSMContext):
+    phone = parse_phone(m.text)
+    if not phone:
+        return await m.answer("❌ Number galat. Example: <code>+919876543210</code>", reply_markup=_back("ad:ub"))
+    d = await state.get_data()
+    wait = await m.answer("📨 Code bhej raha hu...")
+    try:
+        await ctx.engine.userbot.send_code(d["api_id"], d["api_hash"], phone)
+    except Exception as e:
+        await state.clear()
+        return await safe_edit(wait, f"❌ Code nahi gaya: <code>{esc(type(e).__name__)}: {esc(str(e)[:150])}</code>\n"
+                               "api_id/api_hash/number check karo.", _back("ad:ub"))
+    await state.set_state(A.ub_code)
+    await safe_edit(wait, "✅ Telegram app me <b>login code</b> aaya hoga.\n\n"
+                    "⚠️ Code <b>digits ke beech '-' laga ke</b> bhejo, warna Telegram use block kar deta hai:\n"
+                    "<code>1-2-3-4-5</code>", _back("ad:ub"))
+
+
+@router.message(A.ub_code, F.text)
+async def got_ub_code(m: Message, state: FSMContext):
+    code = re.sub(r"\D", "", m.text)
+    await _del(m)
+    if not code:
+        return await m.answer("❌ Digits bhejo. Example: <code>1-2-3-4-5</code>", reply_markup=_back("ad:ub"))
+    try:
+        res = await ctx.engine.userbot.verify(code=code)
+    except Exception as e:
+        msg = str(e)
+        if "expire" in msg.lower() or "pehle" in msg.lower():
+            await state.clear()
+            msg += "\n\nDobara Login se shuru karo."
+        return await m.answer(f"❌ {esc(msg)}", reply_markup=_back("ad:ub"))
+    if res == "need_password":
+        await state.set_state(A.ub_pass)
+        return await m.answer("🔒 2-step verification password bhejo (message delete ho jayega):", reply_markup=_back("ad:ub"))
+    await state.clear()
+    text, kb = await view_userbot()
+    await m.answer("✅ <b>Userbot login ho gaya!</b>\n\n" + text, reply_markup=kb)
+
+
+@router.message(A.ub_pass, F.text)
+async def got_ub_pass(m: Message, state: FSMContext):
+    pw = m.text
+    await _del(m)
+    try:
+        await ctx.engine.userbot.verify(password=pw)
+    except Exception as e:
+        return await m.answer(f"❌ {esc(str(e))}", reply_markup=_back("ad:ub"))
+    await state.clear()
+    text, kb = await view_userbot()
+    await m.answer("✅ <b>Userbot login ho gaya!</b>\n\n" + text, reply_markup=kb)
+
+
+# ------------------------------------------------------------------ users / access
+async def view_users():
+    rows = await ctx.db.q("SELECT u.*, (SELECT COUNT(*) FROM targets t WHERE t.owner_id=u.tg_id) n FROM users u "
+                          "ORDER BY is_admin DESC, created_at DESC LIMIT 20")
+    kbrows = []
+    for u in rows:
+        name = (u["full_name"] or u["username"] or str(u["tg_id"]))[:18]
+        if u["is_admin"]:
+            kbrows.append([K.B(f"👑 {name} • {u['n']} targets", "ad:us")])
+        else:
+            kbrows.append([K.B(f"{'✅' if u['is_allowed'] else '⛔'} {name} • {u['n']} targets", f"ad:ut:{u['tg_id']}",
+                               "success" if u["is_allowed"] else "danger")])
+    kbrows += [[K.B("➕ Add by Telegram ID", "ad:ua", "success")], [K.B("« Admin Panel", "ad:home")]]
+    return "👥 <b>Users</b>\n\nTap karke Allow/Block toggle karo.\n✅ allowed  ⛔ blocked  👑 admin", K.kb(*kbrows)
+
+
+@router.callback_query(F.data == "ad:us")
+async def cb_us(c: CallbackQuery, state: FSMContext):
+    await state.clear()
+    text, kb = await view_users()
+    await safe_edit(c.message, text, kb)
+    await c.answer()
+
+
+@router.callback_query(F.data.startswith("ad:ut:"))
+async def cb_ut(c: CallbackQuery):
+    uid = int(c.data.split(":")[2])
+    if uid in cfg.ADMIN_IDS:
+        return await c.answer("Admin ko block nahi kar sakte", show_alert=True)
+    await ctx.db.x("UPDATE users SET is_allowed=1-is_allowed WHERE tg_id=?", (uid,))
+    text, kb = await view_users()
+    await safe_edit(c.message, text, kb)
+    await c.answer("Updated")
+
+
+@router.callback_query(F.data == "ad:ua")
+async def cb_ua(c: CallbackQuery, state: FSMContext):
+    await state.set_state(A.user_add)
+    await safe_edit(c.message, "➕ Us user ka <b>Telegram numeric ID</b> bhejo\n<i>(@userinfobot se milta hai)</i>", _back("ad:us"))
+    await c.answer()
+
+
+@router.message(A.user_add, F.text)
+async def got_user_add(m: Message, state: FSMContext):
+    if not m.text.strip().isdigit():
+        return await m.answer("❌ Sirf number bhejo.", reply_markup=_back("ad:us"))
+    uid = int(m.text.strip())
+    await ctx.db.x("INSERT INTO users(tg_id,is_allowed,created_at) VALUES(?,1,?) ON CONFLICT(tg_id) DO UPDATE SET is_allowed=1",
+                   (uid, int(time.time())))
+    await state.clear()
+    from .bot import send
+    await send(uid, "✅ Access mil gaya! /start dabao.")
+    text, kb = await view_users()
+    await m.answer(f"✅ <code>{uid}</code> ko access mil gaya.\n\n" + text, reply_markup=kb)
+
+
+# ------------------------------------------------------------------ all targets
+@router.callback_query(F.data.startswith("ad:wl:"))
+async def cb_all_targets(c: CallbackQuery):
+    page = int(c.data.split(":")[2])
+    per = 8
+    total = await ctx.db.scalar("SELECT COUNT(*) FROM targets")
+    rows = await ctx.db.q("SELECT t.*, u.username owner FROM targets t LEFT JOIN users u ON u.tg_id=t.owner_id "
+                          "ORDER BY t.id DESC LIMIT ? OFFSET ?", (per, page * per))
+    kb = [[K.B(f"{N.build_list_line(t)[:44]} • {('@' + t['owner']) if t['owner'] else t['owner_id']}", f"t:{t['id']}")] for t in rows]
+    nav = []
+    if page > 0:
+        nav.append(K.B("‹ Prev", f"ad:wl:{page - 1}"))
+    if (page + 1) * per < total:
+        nav.append(K.B("Next ›", f"ad:wl:{page + 1}"))
+    if nav:
+        kb.append(nav)
+    kb.append([K.B("« Admin Panel", "ad:home")])
+    await safe_edit(c.message, f"📋 <b>All Targets</b> ({total})\nTap karke detail/recheck/remove karo.", K.kb(*kb))
+    await c.answer()

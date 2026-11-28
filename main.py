@@ -1,0 +1,71 @@
+"""Run everything in ONE process: Telegram bot + scheduler + userbot + admin panel.
+
+    python main.py
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import sys
+
+from app import util
+from app.bot import build as build_bot
+from app.config import cfg, validate
+from app.db import DB
+from app.engine import Engine
+from app.proxies import ProxyPool
+from app.scheduler import Scheduler
+from app.userbot import Userbot
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+log = logging.getLogger("main")
+
+
+async def amain() -> None:
+    db = DB(cfg.DB_PATH)
+    util.set_tz(await db.sget("timezone", cfg.TIMEZONE))
+    proxies = ProxyPool(db)
+    userbot = Userbot(db)
+    engine = Engine(db, proxies, userbot)
+    bot, dp = build_bot(db, engine)
+    await userbot.start()
+
+    sched = Scheduler(db, engine, proxies)
+    tasks = [
+        asyncio.create_task(sched.run(), name="scheduler"),
+        asyncio.create_task(dp.start_polling(bot, handle_signals=False), name="bot"),
+    ]
+    if cfg.PANEL_ENABLED:       # optional web panel (off by default; admin panel is inside the bot: /admin)
+        import uvicorn
+        from app.admin import create_app
+        app = create_app(db, engine, proxies, userbot)
+        server = uvicorn.Server(uvicorn.Config(app, host=cfg.PANEL_HOST, port=cfg.PANEL_PORT, log_level="warning"))
+        tasks.append(asyncio.create_task(server.serve(), name="panel"))
+        log.info("Web panel: http://%s:%s", cfg.PANEL_HOST, cfg.PANEL_PORT)
+    log.info("Bot started — admin panel: send /admin to your bot")
+    try:
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for d in done:
+            if d.exception():
+                log.error("%s crashed: %r", d.get_name(), d.exception())
+    finally:
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await userbot.stop()
+        await bot.session.close()
+
+
+def main() -> None:
+    errs = validate()
+    if errs:
+        print("❌ .env problems:\n - " + "\n - ".join(errs), file=sys.stderr)
+        sys.exit(1)
+    try:
+        asyncio.run(amain())
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()
