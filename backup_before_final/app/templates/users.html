@@ -1,0 +1,12 @@
+{% extends "base.html" %}{% block body %}
+<h1>Users &amp; Access</h1>
+<div class="card"><form method="post" action="/users/add" class="row"><input type="hidden" name="csrf" value="{{csrf}}">
+<input name="tg_id" placeholder="Telegram numeric ID" required><button class="g">Give access</button>
+<span class="mut">Naye user ki request bot me admin ko Allow/Reject button ke saath bhi aati hai.</span></form></div>
+<div class="card"><table><tr><th>ID</th><th>User</th><th>Access</th><th>Targets</th><th>Limit</th><th></th></tr>
+{% for u in rows %}<tr><td><code>{{u.tg_id}}</code></td><td>{{u.full_name or ''}} {% if u.username %}@{{u.username}}{% endif %} {% if u.is_admin %}<span class="pill warn">admin</span>{% endif %}</td>
+<td><span class="pill {{'ok' if u.is_allowed else 'bad'}}">{{'allowed' if u.is_allowed else 'blocked'}}</span></td><td>{{u.n}}</td>
+<td><form method="post" action="/users/{{u.tg_id}}/limit" class="inline"><input type="hidden" name="csrf" value="{{csrf}}"><input type="number" name="max_targets" value="{{u.max_targets}}"> <button class="n">Set</button></form></td>
+<td>{% if not u.is_admin %}<form method="post" action="/users/{{u.tg_id}}/toggle" class="inline"><input type="hidden" name="csrf" value="{{csrf}}"><button class="{{'r' if u.is_allowed else 'g'}}">{{'Block' if u.is_allowed else 'Allow'}}</button></form>{% endif %}</td></tr>
+{% else %}<tr><td colspan="6" class="mut">No users</td></tr>{% endfor %}</table></div>
+{% endblock %}

@@ -77,14 +77,14 @@ class Userbot:
             sent = await c.send_code_request(phone.strip())
             self._pending = {"client": c, "phone": phone.strip(), "hash": sent.phone_code_hash,
                              "api_id": api_id, "api_hash": api_hash.strip()}
-            return "Code Telegram app me bheja gaya hai (login code)."
+            return "The login code was sent to your Telegram app."
 
     async def verify(self, code: str = "", password: str = "") -> str:
         """Returns 'ok' | 'need_password' | raises Exception(message)."""
         from telethon import errors as te
         async with self._lock:
             if not self._pending:
-                raise RuntimeError("Pehle phone number daal ke code mangwao.")
+                raise RuntimeError("Request a login code first by entering your phone number.")
             c, phone = self._pending["client"], self._pending["phone"]
             try:
                 if password and not code:
@@ -94,12 +94,12 @@ class Userbot:
             except te.SessionPasswordNeededError:
                 return "need_password"
             except te.PhoneCodeInvalidError:
-                raise RuntimeError("Code galat hai.")
+                raise RuntimeError("Incorrect code.")
             except te.PhoneCodeExpiredError:
-                raise RuntimeError("Code expire ho gaya — dobara code mangwao.")
+                raise RuntimeError("The code has expired — request a new code.")
             except Exception as e:
                 if type(e).__name__ == "PasswordHashInvalidError":
-                    raise RuntimeError("2FA password galat hai.")
+                    raise RuntimeError("Incorrect 2FA password.")
                 raise
             sess = c.session.save()
             await self.db.sset("tg_session", sess)
@@ -120,7 +120,7 @@ class Userbot:
     # ------------------------------------------------------------ channel check
     async def check_channel(self, norm: str) -> Outcome:
         if not self.client:
-            return Outcome("error", "userbot", detail="Userbot logged in nahi hai (Admin Panel → Userbot)")
+            return Outcome("error", "userbot", detail="Userbot is not logged in (Admin Panel → Userbot)")
         if time.time() < self._flood_until:
             return Outcome("error", "userbot", detail=f"FloodWait active ({int(self._flood_until - time.time())}s left)")
         from telethon.tl import functions
@@ -162,13 +162,17 @@ class Userbot:
                 return Outcome("error", "userbot", detail=f"FloodWait {secs}s")
             return Outcome("error", "userbot", detail=f"{name}: {str(e)[:120]}")
 
+    # ------------------------------------------------------------ story check through a Telegram downloader bot
     NOT_FOUND_WORDS = ("not found", "unavailable", "no media", "could not", "couldn't", "invalid", "private")
 
     async def probe_story_via_bot(self, bot_username: str, url: str, wait: int = 45) -> Outcome:
+        """Send the story link to a downloader bot with the userbot.
+        media (video/photo/file) came back -> alive ("ok");  'Media not found or unavailable' -> "gone";
+        bot silent / any error -> "error" (never counted as removal)."""
         if not self.client:
-            return Outcome("error", "storybot", detail="Userbot logged in nahi hai (Admin → Userbot)")
+            return Outcome("error", "storybot", detail="Userbot is not logged in (Admin → Userbot)")
         bot_username = bot_username.lstrip("@")
-        async with self._probe_lock:
+        async with self._probe_lock:                       # one request at a time to that bot
             try:
                 if await self.db.sget("story_bot_started") != bot_username:
                     await self.client.send_message(bot_username, "/start")
@@ -180,50 +184,23 @@ class Userbot:
                 while time.time() < deadline:
                     await asyncio.sleep(2)
                     msgs = await self.client.get_messages(bot_username, limit=10, min_id=sent.id)
-                    for m in sorted(msgs, key=lambda x: x.id):
+                    for m in sorted(msgs, key=lambda x: x.id):          # oldest first
                         if m.out or m.id in seen:
                             continue
                         seen.add(m.id)
                         if m.video or m.photo or m.gif or m.document:
+                            log.info("storybot %s: media received -> ALIVE", bot_username)
                             return Outcome("ok", "storybot", {"live": True})
                         text = (m.raw_text or "").lower()
+                        log.info("storybot %s: text reply %r", bot_username, text[:80])
                         if any(w in text for w in self.NOT_FOUND_WORDS):
                             return Outcome("gone", "storybot", detail=(m.raw_text or "")[:100])
-                return Outcome("error", "storybot", detail=f"bot ne {wait}s me jawab nahi diya")
+                        # anything else ("Downloading...", ads) -> keep waiting
+                log.warning("storybot %s: no usable reply in %ss", bot_username, wait)
+                return Outcome("error", "storybot", detail=f"bot did not respond within {wait}s")
             except Exception as e:
                 name = type(e).__name__
+                log.warning("storybot probe failed: %s: %s", name, e)
                 if name == "FloodWaitError":
                     self._flood_until = time.time() + int(getattr(e, "seconds", 60))
                 return Outcome("error", "storybot", detail=f"{name}: {str(e)[:120]}")
-
-
-    # ------------------------------------------------------------ story check via download bot
-    async def check_story_via_bot(self, story_url: str, download_bot: str = "instagram_load_bot") -> Outcome:
-        """
-        Send story URL to @instagram_load_bot.
-        - Media aaya  → alive (ok)
-        - "Media not found or unavailable" → gone
-        """
-        if not self.client:
-            return Outcome("error", "userbot", detail="Userbot logged in nahi hai")
-
-        try:
-            await self.client.send_message(download_bot, story_url)
-            await asyncio.sleep(8)
-
-            async for msg in self.client.iter_messages(download_bot, limit=6):
-                text = (msg.text or "").lower()
-
-                if "media not found" in text or "unavailable" in text:
-                    return Outcome("gone", "story_bot", detail="Media not found or unavailable")
-
-                if msg.media or msg.document or msg.video or msg.photo:
-                    return Outcome("ok", "story_bot", detail="Media received")
-
-                if any(x in text for x in [".mp4", "download", "story", "saved", "file"]):
-                    return Outcome("ok", "story_bot", detail="Media text reply")
-
-            return Outcome("error", "story_bot", detail="No response from download bot")
-
-        except Exception as e:
-            return Outcome("error", "story_bot", detail=f"{type(e).__name__}: {str(e)[:120]}")

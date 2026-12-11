@@ -73,7 +73,7 @@ def protected_post(fn):
             return RedirectResponse("/login", status_code=303)
         form = await _form(r)
         if form is None:
-            return _redirect("/", "CSRF check failed — page reload karo", False)
+            return _redirect("/", "CSRF check failed — please reload the page", False)
         return await fn(r, form)
     return wrapper
 
@@ -87,7 +87,7 @@ async def login_post(r: Request):
     ip = r.client.host if r.client else "?"
     attempts = [t for t in _login_attempts.get(ip, []) if time.time() - t < 600]
     if len(attempts) >= 5:
-        return _redirect("/login", "Bahut attempts — 10 min baad try karo", False)
+        return _redirect("/login", "Too many attempts — try again in 10 minutes", False)
     form = await r.form()
     u_ok = hmac.compare_digest(str(form.get("username", "")), cfg.ADMIN_USERNAME)
     p_ok = hmac.compare_digest(str(form.get("password", "")), cfg.ADMIN_PASSWORD)
@@ -98,7 +98,7 @@ async def login_post(r: Request):
         return RedirectResponse("/", status_code=303)
     attempts.append(time.time())
     _login_attempts[ip] = attempts
-    return _redirect("/login", "Galat username/password", False)
+    return _redirect("/login", "Incorrect username or password", False)
 
 
 @protected_post
@@ -178,7 +178,7 @@ async def save_general(r: Request, form):
                 return _redirect("/settings", f"{key} must be {lo}-{hi}", False)
             await db.sset(key, str(v))
     except ValueError:
-        return _redirect("/settings", "Numbers hi daalo", False)
+        return _redirect("/settings", "Enter numbers only", False)
     tz = str(form.get("timezone", "")).strip()
     if tz:
         try:
@@ -210,7 +210,7 @@ async def save_key(r: Request, form):
     key = str(form.get("key", "")).strip()
     ok, msg = await providers.test_key(name, key)       # TEST FIRST, save only when it works
     if not ok:
-        return _redirect("/settings", f"{name}: {msg} — key SAVE nahi hui", False)
+        return _redirect("/settings", f"{name}: {msg} — key was NOT saved", False)
     await _db(r).sset(f"key_{name}", key)
     return _redirect("/settings", f"{name}: {msg} — key saved")
 
@@ -240,7 +240,7 @@ async def userbot_code(r: Request, form):
         msg = await ub.send_code(str(form.get("api_id", "")).strip(), str(form.get("api_hash", "")).strip(),
                                  str(form.get("phone", "")).strip())
     except Exception as e:
-        return _redirect("/userbot", f"Code bhejne me error: {type(e).__name__}: {e}", False)
+        return _redirect("/userbot", f"Error sending code: {type(e).__name__}: {e}", False)
     return _redirect("/userbot", msg)
 
 
@@ -252,8 +252,8 @@ async def userbot_verify(r: Request, form):
     except Exception as e:
         return _redirect("/userbot" + ("?pw=1" if form.get("password") else ""), str(e), False)
     if res == "need_password":
-        return _redirect("/userbot?pw=1", "2FA password chahiye — niche daalo")
-    return _redirect("/userbot", "Userbot login ho gaya ✅")
+        return _redirect("/userbot?pw=1", "2FA password required — enter it below")
+    return _redirect("/userbot", "Userbot logged in ✅")
 
 
 @protected_post
@@ -315,17 +315,17 @@ async def users_add(r: Request, form):
     try:
         uid = int(str(form.get("tg_id", "")).strip())
     except ValueError:
-        return _redirect("/users", "Telegram numeric ID daalo", False)
+        return _redirect("/users", "Enter a Telegram numeric ID", False)
     await _db(r).x("INSERT INTO users(tg_id,is_allowed,created_at) VALUES(?,1,?) "
                    "ON CONFLICT(tg_id) DO UPDATE SET is_allowed=1", (uid, int(time.time())))
-    return _redirect("/users", f"{uid} ko access mil gaya ✅")
+    return _redirect("/users", f"Access granted to {uid} ✅")
 
 
 @protected_post
 async def users_toggle(r: Request, form):
     uid = int(r.path_params["uid"])
     if uid in cfg.ADMIN_IDS:
-        return _redirect("/users", "Admin ka access hata nahi sakte", False)
+        return _redirect("/users", "Admin access cannot be removed", False)
     await _db(r).x("UPDATE users SET is_allowed=1-is_allowed WHERE tg_id=?", (uid,))
     return _redirect("/users", "Updated")
 
@@ -335,7 +335,7 @@ async def users_limit(r: Request, form):
     try:
         n = max(1, int(str(form.get("max_targets", "50"))))
     except ValueError:
-        return _redirect("/users", "Number daalo", False)
+        return _redirect("/users", "Enter a number", False)
     await _db(r).x("UPDATE users SET max_targets=? WHERE tg_id=?", (n, int(r.path_params["uid"])))
     return _redirect("/users", "Limit updated")
 
@@ -374,7 +374,7 @@ async def wl_toggle(r: Request, form):
 async def wl_recheck(r: Request, form):
     res = await r.app.state.engine.process(int(r.path_params["tid"]))
     if not res:
-        return _redirect("/watchlist", "Target nahi mila", False)
+        return _redirect("/watchlist", "Target not found", False)
     o = res["outcome"]
     return _redirect("/watchlist", f"Recheck: {o.kind} ({o.source}) {o.detail[:80]}")
 

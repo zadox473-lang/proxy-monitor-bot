@@ -1,6 +1,9 @@
 """Telegram bot (aiogram 3): private access, add/watchlist/recheck/pause/remove, notifications."""
 from __future__ import annotations
 
+import asyncio
+import re
+import html
 import json
 import logging
 import time
@@ -13,8 +16,9 @@ from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import BufferedInputFile, CallbackQuery, InputMediaPhoto, Message
 
+from . import avatars, cards
 from . import keyboards as K
 from . import notify as N
 from .config import cfg
@@ -45,31 +49,23 @@ class AddFlow(StatesGroup):
 PROMPTS = {
     ("instagram", "account"): "Send the Instagram username\nExample: <code>eluvieon</code> or <code>@eluvieon</code>",
     ("instagram", "reel"): "Send the Instagram Reel link\n<code>https://www.instagram.com/reel/XXXXXXXX/</code>",
-    ("instagram", "story"): "Send the Instagram Story <b>link</b> (must include the story ID)\n"
+    ("instagram", "story"): "Send the Instagram Story <b>link</b> (including the story ID)\n"
                             "<code>https://www.instagram.com/stories/username/3123456789012345678/</code>",
     ("facebook", "account"): "Send the Facebook profile/page URL or username",
     ("facebook", "reel"): "Send the Facebook Reel link",
     ("tiktok", "account"): "Send the TikTok username\nExample: <code>@username</code>",
     ("tiktok", "reel"): "Send the TikTok video link",
-    ("telegram", "channel"): "Send the channel username or invite link\nExample: <code>@example_channel</code> or <code>t.me/+invite</code>",
+    ("telegram", "channel"): "Send the channel username or link\nExample: <code>@example_channel</code> or <code>t.me/+invite</code>",
 }
-
-WELCOME = (
-    "👋 <b>Social Monitor</b>\n\n"
-    "Monitor Instagram • Facebook • TikTok • Telegram channels.\n"
-    "Receive detailed alerts with time frame as soon as a ban or removal is detected.\n\n"
-    "Choose an option below:"
-)
-
-HELP = (
-    "❓ <b>Help</b>\n\n"
-    "• <b>Add Target</b> → Select platform + type, then send the username or link.\n"
-    "• The bot re-checks 2–3 times before confirming a ban (to avoid false alerts).\n"
-    "• <b>Story</b>: The link must contain the story ID. After 24 hours it becomes "
-    "'Expired'. If removed earlier, you get 'Removed early'.\n"
-    "• Banned accounts stay under watch — you receive a <b>Back Online</b> alert if they recover.\n"
-    "• Check intervals are configured from the Admin Panel."
-)
+WELCOME = ("👋 <b>Social Monitor</b>\n\nMonitor Instagram • Facebook • TikTok • Telegram channels.\n"
+           "Get a detailed alert, including the time frame, as soon as a ban or removal occurs.\n\nChoose an option below:")
+HELP = ("❓ <b>Help</b>\n\n"
+        "• <b>Add Target</b> → choose a platform and type, then send the username or link.\n"
+        "• Before confirming a ban, the bot re-checks 2-3 times to avoid false alerts.\n"
+        "• <b>Story</b>: the link must include the story ID. \"Expired\" is shown once 24h have elapsed; "
+        "\"Removed early\" if it disappears sooner.\n"
+        "• Banned accounts stay under watch — you will receive a <b>Back Online</b> alert if they return.\n"
+        "• Check intervals are configured in the admin panel.")
 
 
 # ------------------------------------------------------------------ plumbing
@@ -82,9 +78,26 @@ async def send(chat_id: int, text: str, markup=None) -> None:
         log.warning("send to %s failed: %s", chat_id, e)
 
 
+async def send_card(chat_id: int, t: dict, event: str, o, extra: dict | None, text: str, markup,
+                    interval_min: int | None = None) -> bool:
+    """Premium image card + caption. Falls back to plain text if rendering fails."""
+    try:
+        png = await asyncio.to_thread(cards.card_for_event, t, event, o, extra, avatars.load(t["id"]), interval_min)
+        short = len(text) <= 1000
+        await ctx.bot.send_photo(chat_id, BufferedInputFile(png, "card.png"),
+                                 caption=text if short else None, reply_markup=markup if short else None)
+        if not short:
+            await send(chat_id, text, markup)
+        return True
+    except Exception as e:
+        log.warning("card failed (%s) — text fallback", e)
+        await send(chat_id, text, markup)
+        return False
+
+
 async def on_event(t: dict, event: str, o: Outcome | None, extra: dict) -> None:
-    await send(t["owner_id"], N.build_event(t, event, o, extra),
-               K.kb([K.B("📋 Open", f"t:{t['id']}", "primary")]))
+    await send_card(t["owner_id"], t, event, o, extra, N.build_event(t, event, o, extra),
+                    K.kb([K.B("📋 Open", f"t:{t['id']}", "primary")]))
 
 
 async def on_admin_alert(key: str, text: str) -> None:
@@ -95,8 +108,42 @@ async def on_admin_alert(key: str, text: str) -> None:
         await send(aid, text)
 
 
+_TAG = re.compile(r"<[^>]+>")
+
+
+def _section_of(text: str) -> tuple[str, str, str]:
+    """(title, subtitle, accent) for the header card of a screen, taken from its text."""
+    lines = [html.unescape(_TAG.sub("", ln)).strip() for ln in text.split("\n")]
+    lines = [ln for ln in lines if ln]
+    first = lines[0] if lines else "Social Monitor"
+    sub = lines[1] if len(lines) > 1 else ""
+    accent = "blue"
+    if first[:1] in "➕✅":
+        accent = "green"
+    elif first[:2] in ("🛠", "⚙️", "⏱", "🔑", "🌐", "🤖", "🔌", "🎞", "👥", "🕒", "📤") or first[:1] in "🛠⚙⏱🔑🌐🤖🔌🎞👥🕒📤":
+        accent = "purple"
+    elif first[:1] in "⚠🗑❌":
+        accent = "red"
+    return first, sub[:90], accent
+
+
 async def safe_edit(msg: Message, text: str, markup=None) -> None:
+    """Edit the current screen IN PLACE. Card messages stay cards: image + caption are swapped together,
+    so a button press never produces a new message below."""
     try:
+        if getattr(msg, "photo", None):
+            if len(_TAG.sub("", text)) <= 980:
+                title, sub, accent = _section_of(text)
+                png = await asyncio.to_thread(cards.section_card, title, sub, accent)
+                await msg.edit_media(InputMediaPhoto(media=BufferedInputFile(png, "card.png"), caption=text, parse_mode="HTML"),
+                                     reply_markup=markup)
+                return
+            try:                                                  # too long for a caption -> plain text screen
+                await msg.delete()
+            except Exception:
+                pass
+            await msg.answer(text, reply_markup=markup)
+            return
         await msg.edit_text(text, reply_markup=markup)
     except TelegramBadRequest as e:
         if "not modified" not in str(e).lower():
@@ -112,10 +159,8 @@ class Access(BaseMiddleware):
         row = await db.one("SELECT * FROM users WHERE tg_id=?", (u.id,))
         is_env_admin = u.id in cfg.ADMIN_IDS
         if not row:
-            await db.x(
-                "INSERT INTO users(tg_id,username,full_name,is_admin,is_allowed,created_at) VALUES(?,?,?,?,?,?)",
-                (u.id, u.username, u.full_name, int(is_env_admin), int(is_env_admin), int(time.time()))
-            )
+            await db.x("INSERT INTO users(tg_id,username,full_name,is_admin,is_allowed,created_at) VALUES(?,?,?,?,?,?)",
+                       (u.id, u.username, u.full_name, int(is_env_admin), int(is_env_admin), int(time.time())))
             row = await db.one("SELECT * FROM users WHERE tg_id=?", (u.id,))
         elif is_env_admin and not (row["is_admin"] and row["is_allowed"]):
             await db.update("users", u.id, "tg_id", is_admin=1, is_allowed=1)
@@ -129,19 +174,13 @@ class Access(BaseMiddleware):
         if isinstance(event, CallbackQuery):
             await event.answer("⛔ Access denied", show_alert=True)
             return
-        await event.answer(
-            f"⛔ <b>This is a private bot.</b>\n"
-            f"Please send your ID to the admin: <code>{u.id}</code>\n"
-            "An access request has been sent to the admin."
-        )
+        await event.answer(f"⛔ <b>This is a private bot.</b>\nSend your ID to the admin: <code>{u.id}</code>\n"
+                           "An access request has been sent to the admin.")
         if time.time() - _last_access_req.get(u.id, 0) > 6 * 3600:
             _last_access_req[u.id] = time.time()
             for aid in cfg.ADMIN_IDS:
-                await send(
-                    aid,
-                    f"🔐 <b>Access Request</b>\n{esc(u.full_name)} (@{esc(u.username)})\nID: <code>{u.id}</code>",
-                    K.access_request(u.id)
-                )
+                await send(aid, f"🔐 <b>Access request</b>\n{esc(u.full_name)} (@{esc(u.username)})\nID: <code>{u.id}</code>",
+                           K.access_request(u.id))
 
 
 router.message.middleware(Access())
@@ -149,17 +188,56 @@ router.callback_query.middleware(Access())
 
 
 # ------------------------------------------------------------------ menu
+async def welcome_png(user: dict, tg_user) -> bytes:
+    if True:
+        rows = await ctx.db.q("SELECT status, paused, COUNT(*) n FROM targets WHERE owner_id=? GROUP BY status, paused", (user["tg_id"],))
+        total = sum(r["n"] for r in rows)
+        active = sum(r["n"] for r in rows if r["status"] == "active" and not r["paused"])
+        tiles = [("Targets", str(total)), ("Watching", str(active)), ("Down", str(sum(r["n"] for r in rows if r["status"] not in ("active", "expired"))))]
+        if user["is_admin"]:
+            tiles.append(("Proxies alive", str((await ctx.engine.proxies.stats())["alive"])))
+        photo = None
+        try:
+            ph = await ctx.bot.get_user_profile_photos(tg_user.id, limit=1)
+            if ph.total_count:
+                import io
+                buf = io.BytesIO()
+                await ctx.bot.download(ph.photos[0][0], destination=buf)
+                photo = buf.getvalue()
+        except Exception:
+            pass
+        return await asyncio.to_thread(cards.profile_card, tg_user.full_name, tg_user.id,
+                                       "OWNER" if user["is_admin"] else "USER", tiles, "ONLINE", photo,
+                                       username=tg_user.username)
+
+
 @router.message(CommandStart())
 @router.message(Command("menu"))
 async def cmd_start(m: Message, state: FSMContext, user: dict):
     await state.clear()
-    await m.answer(WELCOME, reply_markup=K.main_menu(bool(user["is_admin"])))
+    kb = K.main_menu(bool(user["is_admin"]))
+    try:
+        png = await welcome_png(user, m.from_user)
+        await m.answer_photo(BufferedInputFile(png, "card.png"), caption=WELCOME, reply_markup=kb)
+    except Exception as e:
+        log.warning("welcome card failed (%s)", e)
+        await m.answer(WELCOME, reply_markup=kb)
 
 
 @router.callback_query(F.data == "m:main")
 async def cb_main(c: CallbackQuery, state: FSMContext, user: dict):
     await state.clear()
-    await safe_edit(c.message, WELCOME, K.main_menu(bool(user["is_admin"])))
+    kb = K.main_menu(bool(user["is_admin"]))
+    try:
+        if getattr(c.message, "photo", None):
+            png = await welcome_png(user, c.from_user)
+            await c.message.edit_media(InputMediaPhoto(media=BufferedInputFile(png, "card.png"), caption=WELCOME, parse_mode="HTML"),
+                                       reply_markup=kb)
+        else:
+            await safe_edit(c.message, WELCOME, kb)
+    except Exception as e:
+        if "not modified" not in str(e).lower():
+            await safe_edit(c.message, WELCOME, kb)
     await c.answer()
 
 
@@ -175,12 +253,9 @@ async def cb_access(c: CallbackQuery, user: dict):
         return await c.answer("Admin only", show_alert=True)
     _, uid, ok = c.data.split(":")
     await ctx.db.update("users", int(uid), "tg_id", is_allowed=int(ok))
-    await safe_edit(
-        c.message,
-        c.message.html_text + ("\n\n✅ <b>Allowed</b>" if ok == "1" else "\n\n⛔ <b>Rejected</b>")
-    )
+    await safe_edit(c.message, c.message.html_text + ("\n\n✅ <b>Allowed</b>" if ok == "1" else "\n\n⛔ <b>Rejected</b>"))
     if ok == "1":
-        await send(int(uid), "✅ Access granted! Please press /start.")
+        await send(int(uid), "✅ Access granted! Press /start to begin.")
     await c.answer("Done")
 
 
@@ -195,11 +270,7 @@ async def cb_add(c: CallbackQuery, state: FSMContext):
 @router.callback_query(F.data.startswith("pf:"))
 async def cb_platform(c: CallbackQuery):
     p = c.data.split(":")[1]
-    await safe_edit(
-        c.message,
-        f"{N.PLATFORM[p][0]} <b>{N.PLATFORM[p][1]}</b>\n\nWhat would you like to monitor?",
-        K.types(p)
-    )
+    await safe_edit(c.message, f"{N.PLATFORM[p][0]} <b>{N.PLATFORM[p][1]}</b>\n\nWhat would you like to monitor?", K.types(p))
     await c.answer()
 
 
@@ -210,11 +281,7 @@ async def cb_type(c: CallbackQuery, state: FSMContext):
         return await c.answer(UNSUPPORTED_NOTE[(p, ty)], show_alert=True)
     await state.set_state(AddFlow.value)
     await state.update_data(platform=p, ttype=ty)
-    await safe_edit(
-        c.message,
-        f"🎯 <b>{N.PLATFORM[p][1]} {N.TYPE_LABEL[ty]}</b>\n\n{PROMPTS[(p, ty)]}",
-        K.cancel_row()
-    )
+    await safe_edit(c.message, f"🎯 <b>{N.PLATFORM[p][1]} {N.TYPE_LABEL[ty]}</b>\n\n{PROMPTS[(p, ty)]}", K.cancel_row())
     await c.answer()
 
 
@@ -232,12 +299,9 @@ async def _create_target(uid: int, d: dict, o: Outcome | None) -> dict:
         "status_changed_at,followers,following,posts,snapshot,meta) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (uid, d["platform"], d["ttype"], d["value"], d["norm"], upd.get("display_name"), status, now,
          now + iv, now if status != "active" else None, upd.get("followers"), upd.get("following"),
-         upd.get("posts"), upd.get("snapshot"), json.dumps(d.get("meta") or {}))
-    )
-    return await ctx.db.one(
-        "SELECT * FROM targets WHERE owner_id=? AND platform=? AND ttype=? AND norm=?",
-        (uid, d["platform"], d["ttype"], d["norm"])
-    )
+         upd.get("posts"), upd.get("snapshot"), json.dumps(d.get("meta") or {})))
+    return await ctx.db.one("SELECT * FROM targets WHERE owner_id=? AND platform=? AND ttype=? AND norm=?",
+                            (uid, d["platform"], d["ttype"], d["norm"]))
 
 
 @router.message(AddFlow.value, F.text)
@@ -252,20 +316,12 @@ async def got_value(m: Message, state: FSMContext, user: dict):
     cnt = await ctx.db.scalar("SELECT COUNT(*) FROM targets WHERE owner_id=?", (m.from_user.id,))
     if not user["is_admin"] and cnt >= user["max_targets"]:
         await state.clear()
-        return await m.answer(
-            f"⚠️ You have reached your limit of {user['max_targets']} targets.",
-            reply_markup=K.main_menu()
-        )
-    dup = await ctx.db.one(
-        "SELECT id FROM targets WHERE owner_id=? AND platform=? AND ttype=? AND norm=?",
-        (m.from_user.id, p, ty, nt["norm"])
-    )
+        return await m.answer(f"⚠️ You have reached your limit ({user['max_targets']} targets).", reply_markup=K.main_menu())
+    dup = await ctx.db.one("SELECT id FROM targets WHERE owner_id=? AND platform=? AND ttype=? AND norm=?",
+                           (m.from_user.id, p, ty, nt["norm"]))
     if dup:
         await state.clear()
-        return await m.answer(
-            "ℹ️ This target is already in your watchlist.",
-            reply_markup=K.kb([K.B("📋 Open", f"t:{dup['id']}", "primary")])
-        )
+        return await m.answer("ℹ️ This target is already in your watchlist.", reply_markup=K.kb([K.B("📋 Open", f"t:{dup['id']}", "primary")]))
 
     wait = await m.answer("🔎 Checking...")
     o = await ctx.engine.probe(p, ty, nt)
@@ -274,15 +330,24 @@ async def got_value(m: Message, state: FSMContext, user: dict):
         await state.clear()
         t = await _create_target(m.from_user.id, base, o)
         iv = (await ctx.engine.interval_seconds(p, ty)) // 60
-        return await safe_edit(wait, N.build_added(t, o, iv), K.target_actions(t))
+        prof = await ctx.engine.fetch_profile(nt["meta"]["handle"]) if ty == "story" else None
+        info = prof if (prof is not None and prof.kind == "ok") else o
+        if (info.data or {}).get("avatar"):
+            await avatars.save(t["id"], info.data["avatar"])
+        if ty == "story" and info is prof:                      # keep full name for later cards
+            await ctx.db.update("targets", t["id"], display_name=(prof.data.get("full_name") or None),
+                                snapshot=json.dumps({k: v for k, v in prof.data.items() if v is not None and k != "bio"}))
+            t = await ctx.db.one("SELECT * FROM targets WHERE id=?", (t["id"],))
+        try:
+            await wait.delete()
+        except Exception:
+            pass
+        return await send_card(m.chat.id, t, "added", info, None, N.build_added(t, o, iv, prof),
+                               K.target_actions(t), interval_min=iv)
 
     if o.kind == "expired":
         await state.clear()
-        return await safe_edit(
-            wait,
-            "⌛ This story has already completed its 24-hour lifetime. There is no need to monitor it.",
-            K.kb([K.BACK()])
-        )
+        return await safe_edit(wait, "⌛ This story has already completed its 24 hours and can no longer be monitored.", K.kb([K.BACK()]))
 
     if o.kind in ("gone", "private", "inaccessible", "restricted"):
         st = ctx.engine.status_for({"ttype": ty}, o)
@@ -293,21 +358,15 @@ async def got_value(m: Message, state: FSMContext, user: dict):
         why = f"The check could not be completed ({esc(o.detail)[:100]}"
     await state.set_state(None)
     await state.update_data(pending=base)
-    await safe_edit(
-        wait,
-        f"⚠️ {why}, source: {esc(o.source)}).\n\n"
-        "Would you still like to add it to the watchlist? "
-        + ("You will receive a <b>Back Online</b> alert if it becomes available again."
-           if base["status"] != "active" else ""),
-        K.add_anyway()
-    )
+    await safe_edit(wait, f"⚠️ {why}, source: {esc(o.source)}).\n\nAdd it to your watchlist anyway? "
+                    + ("You will receive a <b>Back Online</b> alert when it returns." if base["status"] != "active" else ""), K.add_anyway())
 
 
 @router.callback_query(F.data == "addany")
 async def cb_addany(c: CallbackQuery, state: FSMContext):
     d = (await state.get_data()).get("pending")
     if not d:
-        return await c.answer("Session expired — please add the target again", show_alert=True)
+        return await c.answer("Session expired — please start again with Add", show_alert=True)
     await state.clear()
     t = await _create_target(c.from_user.id, d, None)
     iv = (await ctx.engine.interval_seconds(d["platform"], d["ttype"])) // 60
@@ -325,18 +384,11 @@ async def cb_watchlist(c: CallbackQuery, user: dict):
     page = int(c.data.split(":")[1])
     ts = await _my_targets(user)
     if not ts:
-        await safe_edit(
-            c.message,
-            "📋 <b>Your watchlist is empty.</b>\nAdd a target to get started.",
-            K.kb([K.B("➕ Add Target", "add", "success")], [K.BACK()])
-        )
+        await safe_edit(c.message, "📋 <b>Your watchlist is empty.</b>\nAdd a target to get started.", K.kb([K.B("➕ Add Target", "add", "success")], [K.BACK()]))
         return await c.answer()
     down = sum(1 for t in ts if t["status"] not in ("active",))
-    text = (
-        f"📋 <b>Your Watchlist</b> ({len(ts)})\n"
-        f"🟢 Active: {len(ts) - down}   🔴 Down / Finished: {down}\n\n"
-        "Tap a target for details:"
-    )
+    text = (f"📋 <b>Your Watchlist</b> ({len(ts)})\n🟢 active: {len(ts) - down}   🔴 down/finished: {down}\n\n"
+            "Tap a target for details:")
     await safe_edit(c.message, text, K.watchlist(ts, page, 8, N.build_list_line))
     await c.answer()
 
@@ -366,18 +418,10 @@ async def cb_recheck(c: CallbackQuery, user: dict):
     res = await ctx.engine.process(t["id"])
     t2 = res["target"]
     o = res["outcome"]
-    line = {
-        "ok": "✅ Currently available",
-        "gone": "❌ Not found (no alert until confirmed)",
-        "suspect": "❓ Ambiguous result (no alert until confirmed)",
-        "error": f"⚠️ Check failed: {esc(o.detail)[:80]}",
-        "expired": "⌛ Story has expired"
-    }.get(o.kind, o.kind)
-    await safe_edit(
-        c.message,
-        N.build_target_detail(t2) + f"\n\n🔄 <b>Recheck:</b> {line}",
-        K.target_actions(t2)
-    )
+    line = {"ok": "✅ Currently available", "gone": "❌ Not found (no alert until confirmed)",
+            "suspect": "❓ Ambiguous result (no alert until confirmed)", "error": f"⚠️ Check failed: {esc(o.detail)[:80]}",
+            "expired": "⌛ Story expired"}.get(o.kind, o.kind)
+    await safe_edit(c.message, N.build_target_detail(t2) + f"\n\n🔄 <b>Recheck:</b> {line}", K.target_actions(t2))
 
 
 @router.callback_query(F.data.startswith("hi:"))
@@ -405,7 +449,7 @@ async def cb_pause(c: CallbackQuery, user: dict):
 async def cb_remove(c: CallbackQuery, user: dict):
     t = await _get_target(c, user, int(c.data.split(":")[1]))
     if t:
-        await safe_edit(c.message, "⚠️ Are you sure you want to remove this target from the watchlist?", K.confirm_remove(t["id"]))
+        await safe_edit(c.message, "⚠️ Remove this target from your watchlist?", K.confirm_remove(t["id"]))
         await c.answer()
 
 
@@ -415,11 +459,7 @@ async def cb_remove_yes(c: CallbackQuery, user: dict):
     if t:
         await ctx.db.x("DELETE FROM history WHERE target_id=?", (t["id"],))
         await ctx.db.x("DELETE FROM targets WHERE id=?", (t["id"],))
-        await safe_edit(
-            c.message,
-            "🗑 Target has been removed from the watchlist.",
-            K.kb([K.B("📋 Watchlist", "wl:0", "primary"), K.BACK()])
-        )
+        await safe_edit(c.message, "🗑 Removed from your watchlist.", K.kb([K.B("📋 Watchlist", "wl:0", "primary"), K.BACK()]))
         await c.answer()
 
 
@@ -428,26 +468,21 @@ async def cb_remove_yes(c: CallbackQuery, user: dict):
 async def cb_stats(c: CallbackQuery, user: dict):
     rows = await ctx.db.q("SELECT status, COUNT(*) n FROM targets WHERE owner_id=? GROUP BY status", (user["tg_id"],))
     L = ["📊 <b>Stats</b>", ""]
-    L += [f"{N.STATUS_EMOJI.get(r['status'], '•')} {r['status'].replace('_', ' ').title()}: <b>{r['n']}</b>" for r in rows] or ["No targets yet."]
+    L += [f"{N.STATUS_EMOJI.get(r['status'], '•')} {r['status'].replace('_', ' ').title()}: <b>{r['n']}</b>" for r in rows] or ["No targets."]
     if user["is_admin"]:
         px = await ctx.engine.proxies.stats()
-        L += [
-            "",
-            "🛠 <b>System</b>",
-            f"Proxies: {px['alive']} alive / {px['dead']} dead",
-            f"SocialCrawl key: {'✅' if await ctx.db.sget('key_socialcrawl') else '❌'}   "
-            f"HasData key: {'✅' if await ctx.db.sget('key_hasdata') else '❌'}",
-            f"Userbot: {'✅ logged in' if ctx.engine.userbot.client else '❌ not logged in'}",
-            f"Total targets: {await ctx.db.scalar('SELECT COUNT(*) FROM targets')} • "
-            f"Users: {await ctx.db.scalar('SELECT COUNT(*) FROM users')}"
-        ]
+        L += ["", "🛠 <b>System</b>",
+              f"Proxies: {px['alive']} alive / {px['dead']} dead",
+              f"SocialCrawl key: {'✅' if await ctx.db.sget('key_socialcrawl') else '❌'}   HasData key: {'✅' if await ctx.db.sget('key_hasdata') else '❌'}",
+              f"Userbot: {'✅ logged in' if ctx.engine.userbot.client else '❌ not logged in'}",
+              f"Total targets: {await ctx.db.scalar('SELECT COUNT(*) FROM targets')} • Users: {await ctx.db.scalar('SELECT COUNT(*) FROM users')}"]
     await safe_edit(c.message, "\n".join(L), K.kb([K.BACK()]))
     await c.answer()
 
 
 @router.message()
 async def fallback(m: Message, user: dict):
-    await m.answer("Please select an option from the menu 👇", reply_markup=K.main_menu(bool(user["is_admin"])))
+    await m.answer("Choose an option from the menu 👇", reply_markup=K.main_menu(bool(user["is_admin"])))
 
 
 # ------------------------------------------------------------------ entry
@@ -455,10 +490,10 @@ def build(db: DB, engine: Engine) -> tuple[Bot, Dispatcher]:
     bot = Bot(cfg.BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML, link_preview_is_disabled=True))
     dp = Dispatcher(storage=MemoryStorage())
     ctx.db, ctx.engine, ctx.bot = db, engine, bot
-    from . import bot_admin
+    from . import bot_admin          # lazy: bot_admin imports this module
     from . import storybot_cmd
     dp.include_router(storybot_cmd.router)
-    dp.include_router(bot_admin.router)
+    dp.include_router(bot_admin.router)   # must come first (main router has a catch-all)
     dp.include_router(router)
     engine.on_event = on_event
     engine.on_admin_alert = on_admin_alert

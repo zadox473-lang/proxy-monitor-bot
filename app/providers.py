@@ -50,6 +50,16 @@ class Http:
             return Resp(0, None, "", f"transport: {type(e).__name__}: {str(e)[:150]}")
 
 
+    async def get_bytes(self, url: str, timeout: int = 10, max_bytes: int = 3_000_000) -> bytes | None:
+        import httpx
+        try:
+            async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as c:
+                r = await c.get(url, headers={"User-Agent": "Mozilla/5.0"})
+            return r.content if r.status_code == 200 and len(r.content) <= max_bytes else None
+        except Exception:
+            return None
+
+
 http = Http()  # tests replace http.get
 
 
@@ -117,6 +127,7 @@ def normalize_profile(d: Any) -> dict:
         "private": _bool(deep_find(d, "private", "is_private")),
         "verified": _bool(deep_find(d, "verified", "is_verified")),
         "bio": deep_find(d, "bio", "biography"),
+        "avatar": deep_find(d, "profile_picture", "profile_pic_url", "profile_pic", "avatar_url", "avatar", "profile_image"),
     }
 
 
@@ -129,7 +140,10 @@ def find_reason(d: Any) -> str:
 async def private_ig(api_url: str, username: str, proxy: str | None = None) -> Outcome:
     if not api_url:
         return Outcome("error", "private_api", detail="PRIVATE_IG_API not set")
-    r = await http.get(api_url, params={"username": username}, proxy=proxy, timeout=25)
+    if "{username}" in api_url:                       # custom URL template, e.g. https://x/api/{username}
+        r = await http.get(api_url.replace("{username}", username), params=None, proxy=proxy, timeout=25)
+    else:
+        r = await http.get(api_url, params={"username": username}, proxy=proxy, timeout=25)
     if r.error:
         return Outcome("error", "private_api", detail=r.error)
     d = r.data
@@ -137,6 +151,12 @@ async def private_ig(api_url: str, username: str, proxy: str | None = None) -> O
         prof = normalize_profile(d["result"])
         prof["username"] = prof.get("username") or username
         return Outcome("ok", "private_api", prof)
+    if isinstance(d, dict) and not d.get("error"):     # flat / differently shaped JSON from other private APIs
+        src = d.get("result") if isinstance(d.get("result"), dict) else (d.get("data") if isinstance(d.get("data"), dict) else d)
+        prof = normalize_profile(src)
+        if prof.get("followers") is not None or prof.get("username") or prof.get("full_name"):
+            prof["username"] = prof.get("username") or username
+            return Outcome("ok", "private_api", prof)
     if isinstance(d, dict) and d.get("error"):
         # "Fetch Failed ... JSONDecodeError" = what your API returns when it gets no profile data.
         # Could be ban OR Instagram blocking the API -> ambiguous -> must be confirmed.
@@ -297,8 +317,8 @@ async def test_key(name: str, key: str) -> tuple[bool, str]:
     return False, "Unknown provider"
 
 
-async def test_private_api(url: str) -> tuple[bool, str]:
-    o = await private_ig(url, "instagram")
+async def test_private_api(url: str, handle: str = "instagram") -> tuple[bool, str]:
+    o = await private_ig(url, handle)
     if o.kind == "ok":
-        return True, f"API works ✅ (instagram → {o.data.get('followers')} followers)"
+        return True, f"API works ✅ ({handle} → {o.data.get('followers')} followers)"
     return False, f"{o.kind}: {o.detail}"

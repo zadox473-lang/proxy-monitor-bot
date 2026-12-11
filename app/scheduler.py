@@ -57,7 +57,7 @@ class Scheduler:
                     if st["total"]:
                         res = await self.proxies.test_all()
                         if res["alive"] == 0:
-                            await self.engine.alert_admin("proxies_dead", "⚠️ Saare proxies DEAD hain! Admin Panel → Proxies me naye daalo.")
+                            await self.engine.alert_admin("proxies_dead", "⚠️ All proxies are DEAD! Add new ones in Admin Panel → Proxies.")
                 if now - self._last_prune > 3600:
                     self._last_prune = now
                     await self.db.x("DELETE FROM history WHERE ts<?", (int(now - 30 * 86400),))

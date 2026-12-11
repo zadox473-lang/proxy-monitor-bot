@@ -13,7 +13,7 @@ PLATFORM = {
 }
 TYPE_LABEL = {"account": "Account", "reel": "Reel", "story": "Story", "channel": "Channel"}
 SOURCE_LABEL = {"private_api": "Proxy Api", "socialcrawl": "SocialCrawl", "hasdata": "HasData",
-                "userbot": "Userbot", "timer": "Timer"}
+                "userbot": "Userbot", "timer": "Timer", "storybot": "Story Bot"}
 STATUS_EMOJI = {"active": "🟢", "banned": "🔴", "private": "🔒", "inaccessible": "⛔", "restricted": "⚠️",
                 "deleted": "🗑", "removed_early": "🗑", "expired": "⌛"}
 
@@ -91,7 +91,48 @@ def _details(t: dict, d: dict | None = None) -> list[str]:
     return L
 
 
-def build_added(t: dict, o: Outcome | None, interval_min: int) -> str:
+_STORY_SRC = {"private_api": "Proxy Private Api", "socialcrawl": "SocialCrawl", "hasdata": "HasData"}
+
+
+def _story_lines(t: dict) -> list[str]:
+    m = _meta(t)
+    return ["<b>Social Media :</b> Instagram Story",
+            f"<b>Username     :</b> @{esc(m.get('handle'))}",
+            f"<b>Story Link   :</b> {esc(t['value'])}",
+            f"<b>Story ID     :</b> <code>{esc(m.get('story_id'))}</code>"]
+
+
+def build_story_added(t: dict, interval_min: int, prof: Outcome | None) -> str:
+    fetched = _STORY_SRC.get((prof.source if prof else ""), None) if prof and prof.kind == "ok" else None
+    L = ["✅ <b>Successfully Added to Watchlist</b>", "", "📖 <b>Story Details</b>"] + _story_lines(t)
+    if prof and prof.kind == "ok" and prof.data.get("full_name"):
+        L.append(f"<b>Full Name    :</b> {esc(prof.data['full_name'])}")
+    left = story_left(t)
+    L += ["", f"<b>Added At      :</b> {fmt_dt(t['added_at'])}",
+          f"<b>Check Interval:</b> Every {interval_min} minute{'s' if interval_min != 1 else ''}"]
+    if left:
+        L.append(f"<b>⏳ Time left   :</b> {left}")
+    L += ["", f"<i>Username fetched by: {fetched or 'N/A (profile APIs did not respond)'}</i>"]
+    return "\n".join(L)
+
+
+def build_story_removed(t: dict, o: Outcome | None, extra: dict) -> str:
+    m, det = _meta(t), (t["status_changed_at"] or time.time())
+    src = {"storybot": "Story Bot", "socialcrawl": "SocialCrawl"}.get((o.source if o else ""), _src(o))
+    L = ["🗑️ <b>Instagram Story Removed</b>", ""] + _story_lines(t)
+    L += ["", "<b>Status       :</b> ❌ Story Deleted / Removed Early",
+          f"<b>Detected After:</b> {extra.get('fails') or 2} consecutive fails", "",
+          f"⏱ <b>Time Frame :</b> {fmt_duration(det - t['added_at'])}",
+          f"<b>Added to Watch:</b> {fmt_dt(t['added_at'])}",
+          f"<b>Deleted At    :</b> {fmt_dt(det)}", "",
+          f"<b>Remaining was:</b> {fmt_duration(m.get('expires_at', det) - det)} left (out of 24h)", "",
+          f"<b>Source:</b> By {src} (Confirmed)"]
+    return "\n".join(L)
+
+
+def build_added(t: dict, o: Outcome | None, interval_min: int, prof: Outcome | None = None) -> str:
+    if t["ttype"] == "story":
+        return build_story_added(t, interval_min, prof)
     L = ["🚨 <b>Account Details:</b>" if t["ttype"] == "account" else f"🚨 <b>{TYPE_LABEL.get(t['ttype'], '')} Details:</b>",
          f"<b>SocialMedia:</b> {_head(t)}", ""]
     L += _details(t, o.data if o else None)
@@ -120,6 +161,8 @@ _DOWN_TITLE = {
 
 def build_down(t: dict, o: Outcome | None, extra: dict) -> str:
     status = extra["new_status"]
+    if t["ttype"] == "story" and status == "removed_early":
+        return build_story_removed(t, o, extra)
     title, sub = _DOWN_TITLE.get((t["ttype"], status), (f"🚨 {status.upper()}", ""))
     det = t["status_changed_at"] or time.time()
     L = [f"<b>{title}</b>", f"{_head(t)}", ""]
@@ -200,7 +243,7 @@ def _short(t: dict) -> str:
 
 def build_history(rows: list[dict]) -> str:
     if not rows:
-        return "📜 History khali hai."
+        return "📜 History is empty."
     ic = {"ok": "✅", "gone": "❌", "suspect": "❓", "private": "🔒", "error": "⚠️", "expired": "⌛",
           "inaccessible": "⛔", "restricted": "⚠️"}
     L = ["📜 <b>Last checks</b>", ""]

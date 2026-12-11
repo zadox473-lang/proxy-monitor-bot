@@ -3,17 +3,20 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import random
 import re
 import time
 from typing import Awaitable, Callable
 
-from . import providers
+from . import avatars, providers
 from .config import cfg
 from .db import DB
 from .proxies import ProxyPool
 from .providers import Outcome
 from .userbot import Userbot
+
+log = logging.getLogger(__name__)
 
 # (platform, ttype) -> default interval minutes
 DEFAULT_IV = {
@@ -25,8 +28,8 @@ DEFAULT_IV = {
 SUPPORTED = set(DEFAULT_IV)
 # shown in bot but not possible with current APIs (no endpoint exists in docs)
 UNSUPPORTED_NOTE = {
-    ("facebook", "story"): "Facebook story: koi API endpoint available nahi hai (SocialCrawl/HasData docs me nahi). Coming soon.",
-    ("tiktok", "story"): "TikTok story: koi API endpoint available nahi hai (SocialCrawl docs me nahi). Coming soon.",
+    ("facebook", "story"): "Facebook story: no API endpoint is currently available (not listed in the SocialCrawl/HasData docs). Coming soon.",
+    ("tiktok", "story"): "TikTok story: no API endpoint is currently available (not listed in the SocialCrawl docs). Coming soon.",
 }
 DOWN_STATES = {"banned", "private", "inaccessible", "restricted"}     # keep watching -> "back online"
 FINISHED_STATES = {"deleted", "removed_early", "expired"}              # nothing more to watch
@@ -51,28 +54,28 @@ def normalize_target(platform: str, ttype: str, raw: str) -> dict:
     """-> {norm, value, display, meta}. Raises ValueError(user-facing message)."""
     raw = raw.strip()
     if not raw:
-        raise ValueError("Khali input.")
+        raise ValueError("Input is empty.")
     if (platform, ttype) not in SUPPORTED:
-        raise ValueError(UNSUPPORTED_NOTE.get((platform, ttype), "Ye type supported nahi hai."))
+        raise ValueError(UNSUPPORTED_NOTE.get((platform, ttype), "This type is not supported."))
 
     if platform == "instagram" and ttype == "account":
         m = re.search(r"instagram\.com/([A-Za-z0-9._]+)", raw)
         u = (m.group(1) if m else raw).lstrip("@").strip("/ ").lower()
         if not re.fullmatch(r"[a-z0-9._]{1,30}", u) or u in ("p", "reel", "reels", "stories", "explore"):
-            raise ValueError("Instagram username sahi nahi hai. Example: eluvieon")
+            raise ValueError("Invalid Instagram username. Example: eluvieon")
         return {"norm": u, "value": u, "display": f"@{u}", "meta": {}}
 
     if platform == "instagram" and ttype == "reel":
         m = re.search(r"instagram\.com/(?:[A-Za-z0-9._]+/)?(?:reels?|p|tv)/([A-Za-z0-9_-]+)", raw)
         if not m:
-            raise ValueError("Reel link sahi nahi hai. Example: https://www.instagram.com/reel/XXXXXXXX/")
+            raise ValueError("Invalid Reel link. Example: https://www.instagram.com/reel/XXXXXXXX/")
         code = m.group(1)
         return {"norm": code, "value": f"https://www.instagram.com/reel/{code}/", "display": f"reel/{code}", "meta": {}}
 
     if platform == "instagram" and ttype == "story":
         m = re.search(r"instagram\.com/stories/([A-Za-z0-9._]+)/(\d+)", raw)
         if not m:
-            raise ValueError("Story link me ID honi chahiye.\nExample: https://www.instagram.com/stories/username/3123456789012345678/")
+            raise ValueError("The story link must include the story ID.\nExample: https://www.instagram.com/stories/username/3123456789012345678/")
         handle, sid = m.group(1).lower(), m.group(2)
         posted = story_posted_at(sid)
         estimated = posted is None
@@ -86,12 +89,12 @@ def normalize_target(platform: str, ttype: str, raw: str) -> dict:
         m = re.search(r"tiktok\.com/@([A-Za-z0-9._]+)", raw)
         u = (m.group(1) if m else raw).lstrip("@").strip("/ ").lower()
         if not re.fullmatch(r"[a-z0-9._]{1,24}", u):
-            raise ValueError("TikTok username sahi nahi hai. Example: @username")
+            raise ValueError("Invalid TikTok username. Example: @username")
         return {"norm": u, "value": u, "display": f"@{u}", "meta": {}}
 
     if platform == "tiktok" and ttype == "reel":
         if not re.search(r"(tiktok\.com|vm\.tiktok\.com|vt\.tiktok\.com)/", raw):
-            raise ValueError("TikTok video link bhejo (tiktok.com/@user/video/...)")
+            raise ValueError("Send a TikTok video link (tiktok.com/@user/video/...)")
         url = raw.split("?")[0].rstrip("/")
         return {"norm": url.lower(), "value": url, "display": "tiktok video", "meta": {}}
 
@@ -104,13 +107,13 @@ def normalize_target(platform: str, ttype: str, raw: str) -> dict:
         else:
             name = raw.lstrip("@").strip("/ ")
             if not re.fullmatch(r"[A-Za-z0-9.\-]{3,80}", name):
-                raise ValueError("Facebook profile/page URL ya username bhejo.")
+                raise ValueError("Send a Facebook profile/page URL or username.")
             url = f"https://www.facebook.com/{name}"
         return {"norm": url.lower(), "value": url, "display": url.split("facebook.com/")[-1][:40], "meta": {}}
 
     if platform == "facebook" and ttype == "reel":
         if not re.search(r"(facebook\.com|fb\.com|fb\.watch)/", raw):
-            raise ValueError("Facebook reel/video ka link bhejo.")
+            raise ValueError("Send a Facebook reel/video link.")
         url = raw.split("#")[0].split("?")[0].rstrip("/")
         return {"norm": url.lower(), "value": url, "display": "facebook reel", "meta": {}}
 
@@ -122,7 +125,7 @@ def normalize_target(platform: str, ttype: str, raw: str) -> dict:
         m = re.search(r"(?:t\.me|telegram\.me)/([A-Za-z][A-Za-z0-9_]{3,31})", raw)
         u = (m.group(1) if m else raw).lstrip("@").strip("/ ")
         if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{3,31}", u):
-            raise ValueError("Channel username sahi nahi hai. Example: @example_channel")
+            raise ValueError("Invalid channel username. Example: @example_channel")
         return {"norm": u.lower(), "value": u, "display": f"@{u}", "meta": {}}
 
     raise ValueError("Unsupported")
@@ -150,8 +153,16 @@ class Engine:
                 pass
 
     # ------------------------------------------------------------ low level checks
+    async def _private_url(self, platform: str) -> str:
+        if platform == "instagram":
+            return await self.db.sget("private_api_url", cfg.PRIVATE_IG_API) or ""
+        return await self.db.sget(f"private_api.{platform}") or ""
+
     async def _private_ig(self, username: str) -> Outcome:
-        url = await self.db.sget("private_api_url", cfg.PRIVATE_IG_API) or ""
+        return await self._private("instagram", username)
+
+    async def _private(self, platform: str, username: str) -> Outcome:
+        url = await self._private_url(platform)
         if await self.db.sget("private_api_use_proxy", "0") != "1":
             return await providers.private_ig(url, username, None)
         tried: list[str] = []
@@ -181,13 +192,20 @@ class Engine:
         if (p, ty) == ("instagram", "story"):
             if time.time() >= meta.get("expires_at", 0):
                 return Outcome("expired", "timer", detail="24h complete")
-            story_url = t.get("value") or f"https://www.instagram.com/stories/{meta.get('handle')}/{meta.get('story_id')}/"
-            return await self.userbot.check_story_via_bot(story_url)
-            if story_bot:
-                return await self.userbot.probe_story_via_bot(story_bot, t["value"])
-            return await providers.sc_ig_story_alive(sc, meta["handle"], meta["story_id"], fresh=t.get("fails", 0) > 0) if sc else no_key
+            # Stories are ALWAYS checked through the userbot + downloader bot (never the paid APIs).
+            story_bot = (await self.db.sget("story_bot")) or "instagram_load_bot"
+            return await self.userbot.probe_story_via_bot(story_bot, t["value"])
         if (p, ty) in (("tiktok", "account"), ("facebook", "account")):
-            return await providers.sc_profile(sc, p, t["value"]) if sc else no_key
+            purl = await self._private_url(p)
+            o = None
+            if purl:                                              # your own API first, 2 attempts
+                for i in range(2):
+                    o = await self._private(p, t["norm"])
+                    if o.kind == "ok":
+                        return o
+                    if i == 0:
+                        await asyncio.sleep(1.5)
+            return await providers.sc_profile(sc, p, t["value"]) if sc else (o or no_key)
         if (p, ty) in (("tiktok", "reel"), ("facebook", "reel")):
             return await providers.sc_content(sc, p, t["value"]) if sc else no_key
         if (p, ty) == ("telegram", "channel"):
@@ -195,14 +213,16 @@ class Engine:
         return Outcome("error", "internal", detail=f"unsupported {p}/{ty}")
 
     async def confirm(self, t: dict) -> Outcome | None:
-        """Third-party confirmation (Instagram account only). None => no provider configured."""
+        """Third-party confirmation (accounts). None => no provider configured."""
+        p = t.get("platform", "instagram")
+        handle = t["norm"] if p == "instagram" else t["value"]
         sc = await self.db.sget("key_socialcrawl")
-        hd = await self.db.sget("key_hasdata")
+        hd = await self.db.sget("key_hasdata") if p == "instagram" else None
         if not sc and not hd:
             return None
         last = Outcome("error", "none", detail="no confirmation provider answered")
         if sc:
-            o = await providers.sc_profile(sc, "instagram", t["norm"])
+            o = await providers.sc_profile(sc, p, handle)
             if o.kind in ("ok", "gone", "private"):
                 return o
             last = o
@@ -212,6 +232,28 @@ class Engine:
                 return o
             last = o
         return last
+
+    async def fetch_profile(self, username: str) -> Outcome:
+        """Profile details. ALWAYS your private API first (2 attempts); paid APIs only if both fail."""
+        o = Outcome("error", "none", detail="no provider answered")
+        for attempt in range(2):
+            o = await self._private_ig(username)
+            log.info("fetch_profile @%s private attempt %d -> %s %s", username, attempt + 1, o.kind, (o.detail or "")[:120])
+            if o.kind == "ok":
+                return o
+            if attempt == 0:
+                await asyncio.sleep(1.5)
+        sc = await self.db.sget("key_socialcrawl")
+        if sc:
+            c = await providers.sc_profile(sc, "instagram", username)
+            if c.kind == "ok":
+                return c
+        hd = await self.db.sget("key_hasdata")
+        if hd:
+            c = await providers.hasdata_ig(hd, username)
+            if c.kind == "ok":
+                return c
+        return o
 
     async def probe(self, platform: str, ttype: str, nt: dict) -> Outcome:
         """Used when adding a target: one check (+confirmation for ambiguous IG results)."""
@@ -249,7 +291,7 @@ class Engine:
                         (t["id"], int(now), o.kind, t["status"], o.source, (o.detail or "")[:300]))
 
         need = await self._need("consecutive_fails")
-        prev, fails, errs = t["status"], t.get("fails", 0) or 0, t.get("err_count", 0) or 0
+        prev, fails, errs = t["status"], t["fails"], t["err_count"]
         upd: dict = {"last_check_at": int(now)}
         event: tuple[str, Outcome, dict] | None = None
         new_status = prev
@@ -268,6 +310,8 @@ class Engine:
             fails, errs = 0, 0
             upd.update(fails=0, err_count=0)
             self._snapshot(t, o, upd)
+            if (o.data or {}).get("avatar"):
+                await avatars.save_if_missing(t["id"], o.data["avatar"])
             if prev in DOWN_STATES:
                 new_status = "active"
                 event = ("back_online", o, {"downtime": now - (t["status_changed_at"] or now), "was": prev})

@@ -1,0 +1,20 @@
+{% extends "base.html" %}{% block body %}
+<h1>Dashboard</h1>
+<div class="grid" style="margin-bottom:16px">
+<div class="stat"><b>{{total}}</b><span>Targets</span></div>
+<div class="stat"><b>{{users}}</b><span>Allowed users</span></div>
+<div class="stat"><b style="color:var(--ok)">{{px.alive}}</b><span>Proxies alive</span></div>
+<div class="stat"><b style="color:var(--bad)">{{px.dead}}</b><span>Proxies dead</span></div>
+</div>
+<div class="grid" style="margin-bottom:16px">
+<div class="stat"><span>SocialCrawl key</span><b>{{'✅' if sc else '❌'}}</b></div>
+<div class="stat"><span>HasData key</span><b>{{'✅' if hd else '❌'}}</b></div>
+<div class="stat"><span>Userbot</span><b>{{'✅' if ub.logged_in else '❌'}}</b></div>
+</div>
+<div class="card"><h2>By status</h2>
+{% for s in by_status %}<span class="pill">{{STATUS_EMOJI.get(s.status,'•')}} {{s.status}}: {{s.n}}</span> {% else %}<span class="mut">No targets yet</span>{% endfor %}</div>
+<div class="card"><h2>Recent non-OK checks</h2>
+<table><tr><th>Time</th><th>Target</th><th>Result</th><th>Source</th><th>Detail</th></tr>
+{% for h in recent %}<tr><td>{{fmt_dt(h.ts)}}</td><td>{{PLATFORM[h.platform][0]}} {{h.value[:40]}}</td><td><span class="pill {{'warn' if h.kind in ('error','suspect') else 'bad'}}">{{h.kind}}</span></td><td>{{h.source}}</td><td class="mut">{{h.detail}}</td></tr>
+{% else %}<tr><td colspan="5" class="mut">Nothing yet 🎉</td></tr>{% endfor %}</table></div>
+{% endblock %}

@@ -1,7 +1,7 @@
 {% extends "base.html" %}{% block body %}
 <h1>Settings</h1>
 
-<div class="card"><h2>🔑 API keys <span class="mut">(key pehle test hoti hai, tabhi save)</span></h2>
+<div class="card"><h2>🔑 API keys <span class="mut">(keys are tested first and saved only if the test passes)</span></h2>
 {% for name,label,cost,on in [('socialcrawl','SocialCrawl','test = 1 credit',sc),('hasdata','HasData','test = ~10 credits',hd)] %}
 <form method="post" action="/settings/key/{{name}}" class="row"><input type="hidden" name="csrf" value="{{csrf}}">
 <b style="width:110px">{{label}}</b><input name="key" type="password" placeholder="{{'saved ✅ — paste new key to replace' if on else 'paste API key'}}" style="flex:1;min-width:220px" required>
@@ -29,7 +29,7 @@
 <label>Proxy auto-test every (min, 0=off) <input type="number" name="proxy_autotest_minutes" value="{{autotest}}"></label></div>
 <div class="row"><label>Timezone <input name="timezone" value="{{tz}}"></label></div>
 <div class="row"><label style="flex:1">Private Instagram API URL <input class="w" name="private_api_url" value="{{priv_url}}"></label></div>
-<div class="row"><label><input type="checkbox" name="private_api_use_proxy" {{'checked' if priv_proxy}}> Private API calls proxy se bhejo (dead proxy pe auto direct fallback)</label></div>
+<div class="row"><label><input type="checkbox" name="private_api_use_proxy" {{'checked' if priv_proxy}}> Route Private API calls through a proxy (automatic direct fallback if the proxy is dead)</label></div>
 <button>Save</button></form>
 <form method="post" action="/settings/private/test" style="margin-top:10px"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="private_api_url" value="{{priv_url}}"><button class="n">Test private API</button></form></div>
 {% endblock %}
