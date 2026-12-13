@@ -13,6 +13,7 @@ from app.bot import build as build_bot
 from app.config import cfg, validate
 from app.db import DB
 from app.engine import Engine
+from app.feed import Feed
 from app.proxies import ProxyPool
 from app.scheduler import Scheduler
 from app.userbot import Userbot
@@ -28,12 +29,18 @@ async def amain() -> None:
     userbot = Userbot(db)
     engine = Engine(db, proxies, userbot)
     bot, dp = build_bot(db, engine)
+    from app.bot import ctx
+    ctx.feed = Feed(db, engine, bot)
+    engine.on_check = ctx.feed.on_check
     await userbot.start()
+    from app.premium import setup as premium_setup
+    await premium_setup(bot, db)
 
     sched = Scheduler(db, engine, proxies)
     tasks = [
         asyncio.create_task(sched.run(), name="scheduler"),
         asyncio.create_task(dp.start_polling(bot, handle_signals=False), name="bot"),
+        asyncio.create_task(ctx.feed.run(), name="feed"),
     ]
     if cfg.PANEL_ENABLED:       # optional web panel (off by default; admin panel is inside the bot: /admin)
         import uvicorn

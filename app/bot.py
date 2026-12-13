@@ -35,6 +35,7 @@ class Ctx:
     db: DB
     engine: Engine
     bot: Bot
+    feed = None          # set in main.py (status feed to a channel / group)
 
 
 ctx = Ctx()
@@ -120,7 +121,7 @@ def _section_of(text: str) -> tuple[str, str, str]:
     accent = "blue"
     if first[:1] in "➕✅":
         accent = "green"
-    elif first[:2] in ("🛠", "⚙️", "⏱", "🔑", "🌐", "🤖", "🔌", "🎞", "👥", "🕒", "📤") or first[:1] in "🛠⚙⏱🔑🌐🤖🔌🎞👥🕒📤":
+    elif first[:2] in ("🛠", "⚙️", "⏱", "🔑", "🌐", "🤖", "🔌", "🎞", "👥", "🕒", "📤", "📡") or first[:1] in "🛠⚙⏱🔑🌐🤖🔌🎞👥🕒📤📡":
         accent = "purple"
     elif first[:1] in "⚠🗑❌":
         accent = "red"
@@ -175,7 +176,7 @@ class Access(BaseMiddleware):
             await event.answer("⛔ Access denied", show_alert=True)
             return
         await event.answer(f"⛔ <b>This is a private bot.</b>\nSend your ID to the admin: <code>{u.id}</code>\n"
-                           "An access request has been sent to the admin.")
+                           "An access request has been sent to the admin.", reply_markup=K.kb([K.B("💬 Contact Admin @revulet", url="https://t.me/revulet", style="primary")]))
         if time.time() - _last_access_req.get(u.id, 0) > 6 * 3600:
             _last_access_req[u.id] = time.time()
             for aid in cfg.ADMIN_IDS:
@@ -207,7 +208,7 @@ async def welcome_png(user: dict, tg_user) -> bytes:
         except Exception:
             pass
         return await asyncio.to_thread(cards.profile_card, tg_user.full_name, tg_user.id,
-                                       "OWNER" if user["is_admin"] else "USER", tiles, "ONLINE", photo,
+                                       ("OWNER" if tg_user.id in cfg.ADMIN_IDS else "ADMIN") if user["is_admin"] else "USER", tiles, "ONLINE", photo,
                                        username=tg_user.username)
 
 
@@ -491,8 +492,13 @@ def build(db: DB, engine: Engine) -> tuple[Bot, Dispatcher]:
     dp = Dispatcher(storage=MemoryStorage())
     ctx.db, ctx.engine, ctx.bot = db, engine, bot
     from . import bot_admin          # lazy: bot_admin imports this module
+    from . import feed as feed_mod
     from . import storybot_cmd
+    dp.include_router(feed_mod.cmd_router)
     dp.include_router(storybot_cmd.router)
+    from . import premium as premium_mod
+    dp.include_router(premium_mod.router)
+    dp.include_router(feed_mod.router)
     dp.include_router(bot_admin.router)   # must come first (main router has a catch-all)
     dp.include_router(router)
     engine.on_event = on_event

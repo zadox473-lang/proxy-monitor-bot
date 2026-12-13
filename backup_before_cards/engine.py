@@ -1,0 +1,358 @@
+"""Decision engine: target normalising, checking, consecutive-fail state machine, confirmation, story timer."""
+from __future__ import annotations
+
+import asyncio
+import json
+import random
+import re
+import time
+from typing import Awaitable, Callable
+
+from . import providers
+from .config import cfg
+from .db import DB
+from .proxies import ProxyPool
+from .providers import Outcome
+from .userbot import Userbot
+
+# (platform, ttype) -> default interval minutes
+DEFAULT_IV = {
+    ("instagram", "account"): 5, ("instagram", "reel"): 15, ("instagram", "story"): 15,
+    ("facebook", "account"): 15, ("facebook", "reel"): 30,
+    ("tiktok", "account"): 10, ("tiktok", "reel"): 30,
+    ("telegram", "channel"): 10,
+}
+SUPPORTED = set(DEFAULT_IV)
+# shown in bot but not possible with current APIs (no endpoint exists in docs)
+UNSUPPORTED_NOTE = {
+    ("facebook", "story"): "Facebook story: koi API endpoint available nahi hai (SocialCrawl/HasData docs me nahi). Coming soon.",
+    ("tiktok", "story"): "TikTok story: koi API endpoint available nahi hai (SocialCrawl docs me nahi). Coming soon.",
+}
+DOWN_STATES = {"banned", "private", "inaccessible", "restricted"}     # keep watching -> "back online"
+FINISHED_STATES = {"deleted", "removed_early", "expired"}              # nothing more to watch
+STORY_LIFETIME = 24 * 3600
+IG_EPOCH_MS = 1314220021721
+
+Event = Callable[..., Awaitable[None]]
+
+
+# ------------------------------------------------------------------ normalising user input
+def story_posted_at(story_id: str) -> float | None:
+    """Instagram media ids embed the creation time (ms since IG epoch, bits >> 23)."""
+    try:
+        ts = ((int(story_id) >> 23) + IG_EPOCH_MS) / 1000
+    except (ValueError, OverflowError):
+        return None
+    now = time.time()
+    return ts if now - STORY_LIFETIME - 7200 <= ts <= now + 600 else None
+
+
+def normalize_target(platform: str, ttype: str, raw: str) -> dict:
+    """-> {norm, value, display, meta}. Raises ValueError(user-facing message)."""
+    raw = raw.strip()
+    if not raw:
+        raise ValueError("Khali input.")
+    if (platform, ttype) not in SUPPORTED:
+        raise ValueError(UNSUPPORTED_NOTE.get((platform, ttype), "Ye type supported nahi hai."))
+
+    if platform == "instagram" and ttype == "account":
+        m = re.search(r"instagram\.com/([A-Za-z0-9._]+)", raw)
+        u = (m.group(1) if m else raw).lstrip("@").strip("/ ").lower()
+        if not re.fullmatch(r"[a-z0-9._]{1,30}", u) or u in ("p", "reel", "reels", "stories", "explore"):
+            raise ValueError("Instagram username sahi nahi hai. Example: eluvieon")
+        return {"norm": u, "value": u, "display": f"@{u}", "meta": {}}
+
+    if platform == "instagram" and ttype == "reel":
+        m = re.search(r"instagram\.com/(?:[A-Za-z0-9._]+/)?(?:reels?|p|tv)/([A-Za-z0-9_-]+)", raw)
+        if not m:
+            raise ValueError("Reel link sahi nahi hai. Example: https://www.instagram.com/reel/XXXXXXXX/")
+        code = m.group(1)
+        return {"norm": code, "value": f"https://www.instagram.com/reel/{code}/", "display": f"reel/{code}", "meta": {}}
+
+    if platform == "instagram" and ttype == "story":
+        m = re.search(r"instagram\.com/stories/([A-Za-z0-9._]+)/(\d+)", raw)
+        if not m:
+            raise ValueError("Story link me ID honi chahiye.\nExample: https://www.instagram.com/stories/username/3123456789012345678/")
+        handle, sid = m.group(1).lower(), m.group(2)
+        posted = story_posted_at(sid)
+        estimated = posted is None
+        start = posted or time.time()
+        meta = {"handle": handle, "story_id": sid, "posted_at": start,
+                "expires_at": start + STORY_LIFETIME, "estimated": estimated}
+        return {"norm": sid, "value": f"https://www.instagram.com/stories/{handle}/{sid}/",
+                "display": f"@{handle} story", "meta": meta}
+
+    if platform == "tiktok" and ttype == "account":
+        m = re.search(r"tiktok\.com/@([A-Za-z0-9._]+)", raw)
+        u = (m.group(1) if m else raw).lstrip("@").strip("/ ").lower()
+        if not re.fullmatch(r"[a-z0-9._]{1,24}", u):
+            raise ValueError("TikTok username sahi nahi hai. Example: @username")
+        return {"norm": u, "value": u, "display": f"@{u}", "meta": {}}
+
+    if platform == "tiktok" and ttype == "reel":
+        if not re.search(r"(tiktok\.com|vm\.tiktok\.com|vt\.tiktok\.com)/", raw):
+            raise ValueError("TikTok video link bhejo (tiktok.com/@user/video/...)")
+        url = raw.split("?")[0].rstrip("/")
+        return {"norm": url.lower(), "value": url, "display": "tiktok video", "meta": {}}
+
+    if platform == "facebook" and ttype == "account":
+        if re.search(r"(facebook\.com|fb\.com)/", raw):
+            url = raw.split("#")[0]
+            if "profile.php" not in url:
+                url = url.split("?")[0]
+            url = url.rstrip("/")
+        else:
+            name = raw.lstrip("@").strip("/ ")
+            if not re.fullmatch(r"[A-Za-z0-9.\-]{3,80}", name):
+                raise ValueError("Facebook profile/page URL ya username bhejo.")
+            url = f"https://www.facebook.com/{name}"
+        return {"norm": url.lower(), "value": url, "display": url.split("facebook.com/")[-1][:40], "meta": {}}
+
+    if platform == "facebook" and ttype == "reel":
+        if not re.search(r"(facebook\.com|fb\.com|fb\.watch)/", raw):
+            raise ValueError("Facebook reel/video ka link bhejo.")
+        url = raw.split("#")[0].split("?")[0].rstrip("/")
+        return {"norm": url.lower(), "value": url, "display": "facebook reel", "meta": {}}
+
+    if platform == "telegram" and ttype == "channel":
+        m = re.search(r"(?:t\.me|telegram\.me)/(?:\+|joinchat/)([A-Za-z0-9_-]+)", raw)
+        if m:
+            h = m.group(1)
+            return {"norm": "+" + h, "value": f"https://t.me/+{h}", "display": "invite link", "meta": {"invite": h}}
+        m = re.search(r"(?:t\.me|telegram\.me)/([A-Za-z][A-Za-z0-9_]{3,31})", raw)
+        u = (m.group(1) if m else raw).lstrip("@").strip("/ ")
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{3,31}", u):
+            raise ValueError("Channel username sahi nahi hai. Example: @example_channel")
+        return {"norm": u.lower(), "value": u, "display": f"@{u}", "meta": {}}
+
+    raise ValueError("Unsupported")
+
+
+class Engine:
+    def __init__(self, db: DB, proxies: ProxyPool, userbot: Userbot):
+        self.db, self.proxies, self.userbot = db, proxies, userbot
+        self.on_event: Event | None = None          # async (target, event, outcome, extra)
+        self.on_admin_alert: Callable[[str, str], Awaitable[None]] | None = None
+
+    # ------------------------------------------------------------ settings
+    async def interval_seconds(self, platform: str, ttype: str) -> int:
+        mins = await self.db.sget_int(f"iv.{platform}.{ttype}", DEFAULT_IV.get((platform, ttype), 10))
+        return max(60, mins * 60)
+
+    async def _need(self, key: str) -> int:
+        return max(1, await self.db.sget_int(key, 2))
+
+    async def alert_admin(self, key: str, text: str) -> None:
+        if self.on_admin_alert:
+            try:
+                await self.on_admin_alert(key, text)
+            except Exception:
+                pass
+
+    # ------------------------------------------------------------ low level checks
+    async def _private_ig(self, username: str) -> Outcome:
+        url = await self.db.sget("private_api_url", cfg.PRIVATE_IG_API) or ""
+        if await self.db.sget("private_api_use_proxy", "0") != "1":
+            return await providers.private_ig(url, username, None)
+        tried: list[str] = []
+        for _ in range(3):
+            px = await self.proxies.pick(exclude=tried)
+            if not px:
+                break
+            tried.append(px)
+            o = await providers.private_ig(url, username, px)
+            if o.kind == "error" and o.detail.startswith("transport"):
+                await self.proxies.mark(px, False, err=o.detail)       # proxy fault, not the account's
+                continue
+            await self.proxies.mark(px, True)
+            return o
+        return await providers.private_ig(url, username, None)         # all proxies bad -> direct
+
+    async def run_check(self, t: dict) -> Outcome:
+        p, ty = t["platform"], t["ttype"]
+        meta = json.loads(t.get("meta") or "{}")
+        sc = await self.db.sget("key_socialcrawl")
+        no_key = Outcome("error", "socialcrawl", detail="SocialCrawl key not set (Admin Panel → Settings)")
+
+        if (p, ty) == ("instagram", "account"):
+            return await self._private_ig(t["norm"])
+        if (p, ty) == ("instagram", "reel"):
+            return await providers.sc_content(sc, p, t["value"]) if sc else no_key
+        if (p, ty) == ("instagram", "story"):
+            if time.time() >= meta.get("expires_at", 0):
+                return Outcome("expired", "timer", detail="24h complete")
+            story_url = t.get("value") or f"https://www.instagram.com/stories/{meta.get('handle')}/{meta.get('story_id')}/"
+            return await self.userbot.check_story_via_bot(story_url)
+            if story_bot:
+                return await self.userbot.probe_story_via_bot(story_bot, t["value"])
+            return await providers.sc_ig_story_alive(sc, meta["handle"], meta["story_id"], fresh=t.get("fails", 0) > 0) if sc else no_key
+        if (p, ty) in (("tiktok", "account"), ("facebook", "account")):
+            return await providers.sc_profile(sc, p, t["value"]) if sc else no_key
+        if (p, ty) in (("tiktok", "reel"), ("facebook", "reel")):
+            return await providers.sc_content(sc, p, t["value"]) if sc else no_key
+        if (p, ty) == ("telegram", "channel"):
+            return await self.userbot.check_channel(t["norm"])
+        return Outcome("error", "internal", detail=f"unsupported {p}/{ty}")
+
+    async def confirm(self, t: dict) -> Outcome | None:
+        """Third-party confirmation (Instagram account only). None => no provider configured."""
+        sc = await self.db.sget("key_socialcrawl")
+        hd = await self.db.sget("key_hasdata")
+        if not sc and not hd:
+            return None
+        last = Outcome("error", "none", detail="no confirmation provider answered")
+        if sc:
+            o = await providers.sc_profile(sc, "instagram", t["norm"])
+            if o.kind in ("ok", "gone", "private"):
+                return o
+            last = o
+        if hd:
+            o = await providers.hasdata_ig(hd, t["norm"])
+            if o.kind in ("ok", "gone"):
+                return o
+            last = o
+        return last
+
+    async def probe(self, platform: str, ttype: str, nt: dict) -> Outcome:
+        """Used when adding a target: one check (+confirmation for ambiguous IG results)."""
+        fake = {"platform": platform, "ttype": ttype, "norm": nt["norm"], "value": nt["value"],
+                "meta": json.dumps(nt["meta"])}
+        o = await self.run_check(fake)
+        if o.kind == "suspect":
+            c = await self.confirm(fake)
+            if c is not None and c.kind != "error":
+                return c
+        return o
+
+    # ------------------------------------------------------------ status mapping
+    @staticmethod
+    def status_for(t: dict, o: Outcome) -> str:
+        ty = t["ttype"]
+        if ty == "story":
+            return "removed_early"
+        if ty == "reel":
+            return "deleted"
+        if o.kind == "private":
+            return "private"
+        if o.kind in ("inaccessible", "restricted"):
+            return o.kind
+        return "banned"
+
+    # ------------------------------------------------------------ main state machine
+    async def process(self, target_id: int) -> dict | None:
+        t = await self.db.one("SELECT * FROM targets WHERE id=?", (target_id,))
+        if not t:
+            return None
+        o = await self.run_check(t)
+        now = time.time()
+        await self.db.x("INSERT INTO history(target_id,ts,kind,state,source,detail) VALUES(?,?,?,?,?,?)",
+                        (t["id"], int(now), o.kind, t["status"], o.source, (o.detail or "")[:300]))
+
+        need = await self._need("consecutive_fails")
+        prev, fails, errs = t["status"], t.get("fails", 0) or 0, t.get("err_count", 0) or 0
+        upd: dict = {"last_check_at": int(now)}
+        event: tuple[str, Outcome, dict] | None = None
+        new_status = prev
+
+        if o.kind == "error":
+            errs += 1
+            upd["err_count"] = errs
+            if errs in (5, 50):
+                await self.alert_admin(f"err:{t['platform']}:{t['ttype']}",
+                                       f"⚠️ {t['platform']}/{t['ttype']} checks failing ({errs}× in a row)\n"
+                                       f"Source: {o.source}\nReason: {o.detail}")
+        elif o.kind == "expired":
+            new_status = "expired"
+            event = ("down", o, {"new_status": "expired"})
+        elif o.kind == "ok":
+            fails, errs = 0, 0
+            upd.update(fails=0, err_count=0)
+            self._snapshot(t, o, upd)
+            if prev in DOWN_STATES:
+                new_status = "active"
+                event = ("back_online", o, {"downtime": now - (t["status_changed_at"] or now), "was": prev})
+            else:
+                ch = self._changes(t, o)
+                if ch:
+                    event = ("changed", o, {"changes": ch})
+        elif prev in DOWN_STATES:
+            pass                                    # already down: keep silently watching for recovery
+        else:
+            # gone / suspect / private / inaccessible / restricted
+            fails += 1
+            upd["fails"] = fails
+            upd["err_count"] = 0
+            if fails >= need:
+                final: Outcome | None = o
+                if o.kind == "suspect":
+                    c = await self.confirm(t)
+                    if c is None:                   # no confirmation API configured -> trust own checks
+                        final = Outcome("gone", o.source + " (unconfirmed)", detail=o.detail)
+                    elif c.kind == "error":         # confirmation API failed -> retry next cycle, don't alert
+                        final = None
+                        await self.alert_admin("confirm_fail", f"⚠️ Confirmation API failed for {t['value']}: {c.detail}")
+                    elif c.kind == "ok":            # false alarm (our API was blocked, profile exists)
+                        final = None
+                        fails = 0
+                        upd.update(fails=0)
+                        self._snapshot(t, c, upd)
+                    else:
+                        final = c
+                if final is not None:
+                    new_status = self.status_for(t, final)
+                    event = ("down", final, {"new_status": new_status, "fails": fails})
+                    o = final
+
+        if new_status != prev:
+            upd.update(status=new_status, status_changed_at=int(now))
+        # --- schedule next check
+        if new_status in FINISHED_STATES:
+            upd["is_active"] = 0
+        else:
+            if new_status in DOWN_STATES:
+                delay = await self.db.sget_int("recovery_minutes", 30) * 60
+            elif fails > 0 and o.kind != "ok":
+                delay = await self.db.sget_int("fail_retry_seconds", 60)       # re-check quickly after a fail
+            else:
+                delay = await self.interval_seconds(t["platform"], t["ttype"])
+            upd["next_check_at"] = int(now + delay * random.uniform(1.0, 1.08))
+        await self.db.update("targets", t["id"], **upd)
+
+        t2 = await self.db.one("SELECT * FROM targets WHERE id=?", (t["id"],))
+        if event and self.on_event:
+            try:
+                await self.on_event(t2, event[0], event[1], event[2])
+            except Exception as e:  # notification failure must never break monitoring
+                import logging
+                logging.getLogger(__name__).warning("event delivery failed: %s", e)
+        return {"outcome": o, "target": t2, "event": event[0] if event else None}
+
+    # ------------------------------------------------------------ helpers
+    @staticmethod
+    def _snapshot(t: dict, o: Outcome, upd: dict) -> None:
+        d = o.data or {}
+        if not d:
+            return
+        for col, key in (("followers", "followers"), ("following", "following"), ("posts", "posts")):
+            if d.get(key) is not None:
+                upd[col] = d[key]
+        name = d.get("full_name") or d.get("title")
+        if name:
+            upd["display_name"] = str(name)[:120]
+        snap = json.loads(t.get("snapshot") or "{}")
+        snap.update({k: v for k, v in d.items() if v is not None and k != "bio"})
+        upd["snapshot"] = json.dumps(snap, ensure_ascii=False)
+
+    @staticmethod
+    def _changes(t: dict, o: Outcome) -> list[str]:
+        old = json.loads(t.get("snapshot") or "{}")
+        d = o.data or {}
+        out = []
+        if t["ttype"] == "account":
+            if old.get("private") is False and d.get("private") is True:
+                out.append("🔒 Account is now PRIVATE")
+            if old.get("private") is True and d.get("private") is False:
+                out.append("🔓 Account is now PUBLIC")
+            if old.get("verified") is False and d.get("verified") is True:
+                out.append("✔️ Account got VERIFIED")
+        return out

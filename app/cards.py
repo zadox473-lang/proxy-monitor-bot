@@ -391,7 +391,7 @@ def _story_prog(t, meta, ty):
 # ------------------------------------------------------------------ profile / owner card
 def profile_card(name: str, uid, role: str, tiles: list[tuple[str, str]], status_line: str = "ONLINE",
                  avatar: bytes | None = None, sub: str = "", username: str | None = None) -> bytes:
-    ac = ACCENT["purple"] if role.upper() == "OWNER" else ACCENT["blue"]
+    ac = {"OWNER": ACCENT["purple"], "ADMIN": ACCENT["green"]}.get(role.upper(), ACCENT["blue"])
     img = _background(ac)
     d = ImageDraw.Draw(img, "RGBA")
     _rr(d, (14, 14, W - 14, H - 14), 34, outline=LINE, width=2)
@@ -410,7 +410,7 @@ def profile_card(name: str, uid, role: str, tiles: list[tuple[str, str]], status
     if sub:
         _t(d, (tx, 258), sub, "Regular", 22, MUT, max_w=W - tx - PAD, min_size=14)
     d.line((PAD * S, 322 * S, (W - PAD) * S, 322 * S), fill=LINE, width=S)
-    _t(d, (PAD, 344), "WELCOME BACK" if role.upper() == "OWNER" else "WELCOME", "ExtraBold", 40, TXT, max_w=W - 2 * PAD)
+    _t(d, (PAD, 344), "WELCOME BACK" if role.upper() in ("OWNER", "ADMIN") else "WELCOME", "ExtraBold", 40, TXT, max_w=W - 2 * PAD)
     _t(d, (PAD, 394), "Real-time ban & removal monitoring for Instagram, Facebook, TikTok and Telegram",
        "Regular", 21, MUT, max_w=W - 2 * PAD, min_size=15)
     _tiles(d, 448, [(a, b, i == 0) for i, (a, b) in enumerate(tiles[:4])], ac, h=104)

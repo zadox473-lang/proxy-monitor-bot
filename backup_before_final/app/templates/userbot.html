@@ -1,0 +1,23 @@
+{% extends "base.html" %}{% block body %}
+<h1>Telegram Userbot</h1>
+<div class="card">
+{% if st.logged_in %}
+<p>✅ Logged in as <b>{{st.name}}</b> {% if st.username %}(@{{st.username}}){% endif %} • <code>{{st.phone}}</code></p>
+<form method="post" action="/userbot/logout"><input type="hidden" name="csrf" value="{{csrf}}"><button class="r">Logout userbot</button></form>
+{% else %}
+<p class="mut">api_id / api_hash <a href="https://my.telegram.org" target="_blank" style="color:var(--pri)">my.telegram.org</a> se milte hain. Ye userbot sirf channels check karega.</p>
+{% if not pending %}
+<h2>Step 1 — Phone number</h2>
+<form method="post" action="/userbot/code"><input type="hidden" name="csrf" value="{{csrf}}">
+<div class="row"><input name="api_id" placeholder="api_id" value="{{api_id}}" required><input name="api_hash" placeholder="api_hash" value="{{api_hash}}" style="min-width:280px" required></div>
+<div class="row"><input name="phone" placeholder="+91XXXXXXXXXX" required><button>Send code</button></div></form>
+{% else %}
+<h2>Step 2 — {{ 'Two-step password' if need_pw else 'Login code (Telegram app me aaya)' }}</h2>
+<form method="post" action="/userbot/verify"><input type="hidden" name="csrf" value="{{csrf}}">
+{% if need_pw %}<div class="row"><input type="password" name="password" placeholder="2FA password" required><button class="g">Login</button></div>
+{% else %}<div class="row"><input name="code" placeholder="12345" autocomplete="one-time-code" required><button class="g">Verify</button></div>{% endif %}</form>
+<form method="post" action="/userbot/code" class="mut"><input type="hidden" name="csrf" value="{{csrf}}"><details><summary>Restart with a different number</summary>
+<div class="row"><input name="api_id" placeholder="api_id" value="{{api_id}}" required><input name="api_hash" placeholder="api_hash" value="{{api_hash}}" required><input name="phone" placeholder="+91..." required><button class="n">Send code</button></div></details></form>
+{% endif %}{% endif %}</div>
+<p class="mut">⚠️ Session database me store hoti hai (data/monitor.db) — us file ko private rakho. Isi account se kabhi bhi Telegram "Active sessions" me terminate kar sakte ho.</p>
+{% endblock %}

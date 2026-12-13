@@ -112,6 +112,8 @@ def home_kb():
                 [K.B("🔌 Private APIs", "ad:papi", "success"), K.B("🔑 API Keys", "ad:keys", "success")],
                 [K.B("🎞 Story Bot", "ad:sbot", "primary"), K.B("🌐 Proxies", "ad:px")],
                 [K.B("🤖 Userbot (Telegram)", "ad:ub"), K.B("👥 Users", "ad:us")],
+                [K.B("📡 Status Feed (channel / group)", "ad:fd", "primary")],
+                [K.B("💎 Premium Emoji", "ad:pm", "primary")],
                 [K.BACK()])
 
 
@@ -261,7 +263,7 @@ async def cb_ptest(c: CallbackQuery):
 async def cb_purl(c: CallbackQuery, state: FSMContext):
     await state.set_state(A.purl)
     await safe_edit(c.message, "🔗 Send the Private Instagram API URL (without <code>?username=</code>)\n"
-                    "Example: <code>http://54.66.254.41:5000/api/instagram</code>", _back("ad:gen"))
+                    "Example: <code>http://YOUR_SERVER_IP:5000/api/instagram</code>", _back("ad:gen"))
     await c.answer()
 
 
@@ -379,10 +381,11 @@ async def view_sbot():
     cur = await ctx.db.sget("story_bot") or DEFAULT_STORY_BOT
     ub = await ctx.engine.userbot.status()
     text = ("🎞 <b>Story Bot</b>\n"
-            "Stories are checked by your Userbot, which sends each story link to this downloader bot.\n\n"
+            "Instagram stories and reels are checked by your Userbot, which sends each link to this downloader bot.\n"
+            "Reel details (owner, caption) come from SocialCrawl once, when the reel is added.\n\n"
             f"🤖 Bot: <b>@{esc(cur)}</b>\n"
             f"👤 Userbot: {'✅ ' + esc(ub.get('name', '')) if ub.get('logged_in') else '❌ not logged in (Admin → Userbot)'}\n\n"
-            "Video / photo received = story is live.\n“Media not found or unavailable” = re-checked after 1 min, then alerted.")
+            "Video / photo received = it is live.\n“Media not found or unavailable” = re-checked after 1 min, then alerted.")
     return text, K.kb([K.B("✏️ Change bot", "ad:sb:set", "success"), K.B("🧪 Test a link", "ad:sb:test", "primary")],
                       [K.B("« Admin Panel", "ad:home")])
 
@@ -675,17 +678,43 @@ async def got_ub_pass(m: Message, state: FSMContext):
 # ------------------------------------------------------------------ users / access
 async def view_users():
     rows = await ctx.db.q("SELECT u.*, (SELECT COUNT(*) FROM targets t WHERE t.owner_id=u.tg_id) n FROM users u "
-                          "ORDER BY is_admin DESC, created_at DESC LIMIT 20")
+                          "ORDER BY is_admin DESC, created_at DESC LIMIT 30")
     kbrows = []
     for u in rows:
         name = (u["full_name"] or u["username"] or str(u["tg_id"]))[:18]
-        if u["is_admin"]:
-            kbrows.append([K.B(f"👑 {name} • {u['n']} targets", "ad:us")])
+        if u["tg_id"] in cfg.ADMIN_IDS:
+            kbrows.append([K.B(f"👑 {name} • Owner", "ad:us")])
+        elif u["is_admin"]:
+            kbrows.append([K.B(f"🛡 {name} • Admin • {u['n']} targets", f"ad:uv:{u['tg_id']}", "primary")])
         else:
-            kbrows.append([K.B(f"{'✅' if u['is_allowed'] else '⛔'} {name} • {u['n']} targets", f"ad:ut:{u['tg_id']}",
+            kbrows.append([K.B(f"{'✅' if u['is_allowed'] else '⛔'} {name} • {u['n']} targets", f"ad:uv:{u['tg_id']}",
                                "success" if u["is_allowed"] else "danger")])
     kbrows += [[K.B("➕ Add by Telegram ID", "ad:ua", "success")], [K.B("« Admin Panel", "ad:home")]]
-    return "👥 <b>Users</b>\n\nTap a user to toggle Allow/Block.\n✅ allowed  ⛔ blocked  👑 admin", K.kb(*kbrows)
+    return ("👥 <b>Users</b>\n\nTap a user to manage: allow / block / admin rights.\n"
+            "👑 owner   🛡 admin   ✅ allowed   ⛔ blocked"), K.kb(*kbrows)
+
+
+async def view_user(uid: int, viewer_id: int):
+    u = await ctx.db.one("SELECT u.*, (SELECT COUNT(*) FROM targets t WHERE t.owner_id=u.tg_id) n FROM users u WHERE tg_id=?", (uid,))
+    if not u:
+        return "❌ User not found.", _back("ad:us")
+    owner = uid in cfg.ADMIN_IDS
+    role = "👑 Owner" if owner else ("🛡 Admin" if u["is_admin"] else "👤 User")
+    text = (f"👤 <b>{esc(u['full_name'] or 'User')}</b>\n\n"
+            f"🆔 <code>{uid}</code>\n🔗 {('@' + esc(u['username'])) if u['username'] else '—'}\n"
+            f"🎭 Role: <b>{role}</b>\n{'✅ Allowed' if (u['is_allowed'] or u['is_admin']) else '⛔ Blocked'}\n"
+            f"📋 Targets: <b>{u['n']}</b>")
+    rows = []
+    if not owner:
+        if not u["is_admin"]:
+            rows.append([K.B("⛔ Block" if u["is_allowed"] else "✅ Allow", f"ad:ut:{uid}", "danger" if u["is_allowed"] else "success")])
+        if viewer_id in cfg.ADMIN_IDS:
+            rows.append([K.B("🛡 Remove admin" if u["is_admin"] else "🛡 Make admin", f"ad:ur:{uid}",
+                             "danger" if u["is_admin"] else "primary")])
+        else:
+            text += "\n\n<i>Only the owner can change admin rights.</i>"
+    rows.append([K.B("« Users", "ad:us")])
+    return text, K.kb(*rows)
 
 
 @router.callback_query(F.data == "ad:us")
@@ -696,15 +725,47 @@ async def cb_us(c: CallbackQuery, state: FSMContext):
     await c.answer()
 
 
+@router.callback_query(F.data.startswith("ad:uv:"))
+async def cb_uv(c: CallbackQuery):
+    text, kb = await view_user(int(c.data.split(":")[2]), c.from_user.id)
+    await safe_edit(c.message, text, kb)
+    await c.answer()
+
+
 @router.callback_query(F.data.startswith("ad:ut:"))
 async def cb_ut(c: CallbackQuery):
     uid = int(c.data.split(":")[2])
-    if uid in cfg.ADMIN_IDS:
-        return await c.answer("Admins cannot be blocked", show_alert=True)
+    u = await ctx.db.one("SELECT is_admin FROM users WHERE tg_id=?", (uid,))
+    if uid in cfg.ADMIN_IDS or (u and u["is_admin"]):
+        return await c.answer("Remove admin rights first", show_alert=True)
     await ctx.db.x("UPDATE users SET is_allowed=1-is_allowed WHERE tg_id=?", (uid,))
-    text, kb = await view_users()
+    text, kb = await view_user(uid, c.from_user.id)
     await safe_edit(c.message, text, kb)
     await c.answer("Updated")
+
+
+@router.callback_query(F.data.startswith("ad:ur:"))
+async def cb_ur(c: CallbackQuery):
+    uid = int(c.data.split(":")[2])
+    if c.from_user.id not in cfg.ADMIN_IDS:
+        return await c.answer("Only the owner can change admin rights", show_alert=True)
+    if uid in cfg.ADMIN_IDS:
+        return await c.answer("The owner cannot be changed", show_alert=True)
+    u = await ctx.db.one("SELECT is_admin FROM users WHERE tg_id=?", (uid,))
+    if not u:
+        return await c.answer("User not found", show_alert=True)
+    from .bot import send
+    if u["is_admin"]:
+        await ctx.db.x("UPDATE users SET is_admin=0 WHERE tg_id=?", (uid,))
+        await send(uid, "ℹ️ Your admin rights were removed. You can still use the bot as a normal user.")
+        note = "Admin rights removed"
+    else:
+        await ctx.db.x("UPDATE users SET is_admin=1, is_allowed=1 WHERE tg_id=?", (uid,))
+        await send(uid, "🛡 You are now an admin. Send /start to open the Admin Panel.")
+        note = "Admin rights granted"
+    text, kb = await view_user(uid, c.from_user.id)
+    await safe_edit(c.message, text, kb)
+    await c.answer(note)
 
 
 @router.callback_query(F.data == "ad:ua")

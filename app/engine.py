@@ -135,6 +135,7 @@ class Engine:
     def __init__(self, db: DB, proxies: ProxyPool, userbot: Userbot):
         self.db, self.proxies, self.userbot = db, proxies, userbot
         self.on_event: Event | None = None          # async (target, event, outcome, extra)
+        self.on_check: Callable[..., Awaitable[None]] | None = None   # async (target, outcome, info) after EVERY check
         self.on_admin_alert: Callable[[str, str], Awaitable[None]] | None = None
 
     # ------------------------------------------------------------ settings
@@ -188,7 +189,9 @@ class Engine:
         if (p, ty) == ("instagram", "account"):
             return await self._private_ig(t["norm"])
         if (p, ty) == ("instagram", "reel"):
-            return await providers.sc_content(sc, p, t["value"]) if sc else no_key
+            # Liveness: userbot -> downloader bot (stable). Details (owner/title) come from SocialCrawl at add time.
+            story_bot = (await self.db.sget("story_bot")) or "instagram_load_bot"
+            return await self.userbot.probe_story_via_bot(story_bot, t["value"])
         if (p, ty) == ("instagram", "story"):
             if time.time() >= meta.get("expires_at", 0):
                 return Outcome("expired", "timer", detail="24h complete")
@@ -260,6 +263,14 @@ class Engine:
         fake = {"platform": platform, "ttype": ttype, "norm": nt["norm"], "value": nt["value"],
                 "meta": json.dumps(nt["meta"])}
         o = await self.run_check(fake)
+        if (platform, ttype) == ("instagram", "reel"):
+            sc = await self.db.sget("key_socialcrawl")
+            d = await providers.sc_content(sc, platform, nt["value"]) if sc else None
+            if o.kind == "error" and d is not None and d.kind in ("ok", "gone"):
+                return d
+            if o.kind == "ok" and d is not None and d.kind == "ok":
+                return Outcome("ok", "socialcrawl", d.data)
+            return o
         if o.kind == "suspect":
             c = await self.confirm(fake)
             if c is not None and c.kind != "error":
@@ -369,6 +380,12 @@ class Engine:
             except Exception as e:  # notification failure must never break monitoring
                 import logging
                 logging.getLogger(__name__).warning("event delivery failed: %s", e)
+        if self.on_check:
+            try:
+                await self.on_check(t2, o, {"prev": prev, "fails": fails, "need": need, "event": event[0] if event else None})
+            except Exception as e:
+                import logging
+                logging.getLogger(__name__).warning("check feed failed: %s", e)
         return {"outcome": o, "target": t2, "event": event[0] if event else None}
 
     # ------------------------------------------------------------ helpers
