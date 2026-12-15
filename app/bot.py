@@ -151,6 +151,24 @@ async def safe_edit(msg: Message, text: str, markup=None) -> None:
             await msg.answer(text, reply_markup=markup)
 
 
+MAINT_TEXT = ("🛠 <b>Under Maintenance</b>\n"
+              "<blockquote>The bot is being updated right now.\nPlease try again a little later.</blockquote>")
+_MAINT_PNG: dict = {}
+
+
+async def _maintenance_notice(event) -> None:
+    """Card + block-quoted text for normal users while maintenance mode is ON."""
+    if isinstance(event, CallbackQuery):
+        return await event.answer("🛠 Under maintenance - please try again later", show_alert=True)
+    try:
+        if "png" not in _MAINT_PNG:
+            _MAINT_PNG["png"] = await asyncio.to_thread(cards.section_card, "Maintenance", "We will be back shortly", "amber")
+        await event.answer_photo(BufferedInputFile(_MAINT_PNG["png"], filename="maintenance.png"), caption=MAINT_TEXT)
+    except Exception as e:
+        log.warning("maintenance card failed (%s) - text fallback", e)
+        await event.answer(MAINT_TEXT)
+
+
 class Access(BaseMiddleware):
     async def __call__(self, handler, event, data):
         u = event.from_user
@@ -161,13 +179,16 @@ class Access(BaseMiddleware):
         is_env_admin = u.id in cfg.ADMIN_IDS
         if not row:
             await db.x("INSERT INTO users(tg_id,username,full_name,is_admin,is_allowed,created_at) VALUES(?,?,?,?,?,?)",
-                       (u.id, u.username, u.full_name, int(is_env_admin), int(is_env_admin), int(time.time())))
+                       (u.id, u.username, u.full_name, int(is_env_admin), int(is_env_admin or await db.sget("open_mode") == "1"), int(time.time())))
             row = await db.one("SELECT * FROM users WHERE tg_id=?", (u.id,))
         elif is_env_admin and not (row["is_admin"] and row["is_allowed"]):
             await db.update("users", u.id, "tg_id", is_admin=1, is_allowed=1)
             row = await db.one("SELECT * FROM users WHERE tg_id=?", (u.id,))
         if row["username"] != u.username or row["full_name"] != u.full_name:
             await db.update("users", u.id, "tg_id", username=u.username, full_name=u.full_name)
+        if row["is_allowed"] and not row["is_admin"] and await db.sget("maintenance") == "1":
+            await _maintenance_notice(event)
+            return
         if row["is_allowed"] or row["is_admin"]:
             data["user"] = row
             return await handler(event, data)
@@ -191,12 +212,8 @@ router.callback_query.middleware(Access())
 # ------------------------------------------------------------------ menu
 async def welcome_png(user: dict, tg_user) -> bytes:
     if True:
-        rows = await ctx.db.q("SELECT status, paused, COUNT(*) n FROM targets WHERE owner_id=? GROUP BY status, paused", (user["tg_id"],))
-        total = sum(r["n"] for r in rows)
-        active = sum(r["n"] for r in rows if r["status"] == "active" and not r["paused"])
-        tiles = [("Targets", str(total)), ("Watching", str(active)), ("Down", str(sum(r["n"] for r in rows if r["status"] not in ("active", "expired"))))]
-        if user["is_admin"]:
-            tiles.append(("Proxies alive", str((await ctx.engine.proxies.stats())["alive"])))
+        from . import plans as _pl
+        tiles = await _pl.welcome_tiles(ctx.db, user, tg_user.id)
         photo = None
         try:
             ph = await ctx.bot.get_user_profile_photos(tg_user.id, limit=1)
@@ -235,7 +252,12 @@ async def cb_main(c: CallbackQuery, state: FSMContext, user: dict):
             await c.message.edit_media(InputMediaPhoto(media=BufferedInputFile(png, "card.png"), caption=WELCOME, parse_mode="HTML"),
                                        reply_markup=kb)
         else:
-            await safe_edit(c.message, WELCOME, kb)
+            png = await welcome_png(user, c.from_user)
+            await c.message.answer_photo(BufferedInputFile(png, "card.png"), caption=WELCOME, reply_markup=kb)
+            try:
+                await c.message.delete()
+            except Exception:
+                pass
     except Exception as e:
         if "not modified" not in str(e).lower():
             await safe_edit(c.message, WELCOME, kb)
@@ -315,9 +337,11 @@ async def got_value(m: Message, state: FSMContext, user: dict):
         return await m.answer(f"❌ {esc(e)}\n\nPlease try again:", reply_markup=K.cancel_row())
 
     cnt = await ctx.db.scalar("SELECT COUNT(*) FROM targets WHERE owner_id=?", (m.from_user.id,))
-    if not user["is_admin"] and cnt >= user["max_targets"]:
+    from . import plans as _pl
+    _lim = await _pl.limit_for(ctx.db, m.from_user.id, bool(user["is_admin"]), user["max_targets"])
+    if _lim is not None and cnt >= _lim:
         await state.clear()
-        return await m.answer(f"⚠️ You have reached your limit ({user['max_targets']} targets).", reply_markup=K.main_menu())
+        return await m.answer(f"⚠️ You have reached your limit ({_lim} targets).", reply_markup=K.main_menu())
     dup = await ctx.db.one("SELECT id FROM targets WHERE owner_id=? AND platform=? AND ttype=? AND norm=?",
                            (m.from_user.id, p, ty, nt["norm"]))
     if dup:
@@ -498,6 +522,12 @@ def build(db: DB, engine: Engine) -> tuple[Bot, Dispatcher]:
     dp.include_router(storybot_cmd.router)
     from . import premium as premium_mod
     dp.include_router(premium_mod.router)
+    from . import plans as plans_mod
+    dp.include_router(plans_mod.router)
+    from . import backup as backup_mod
+    dp.include_router(backup_mod.router)
+    from . import broadcast as broadcast_mod
+    dp.include_router(broadcast_mod.router)
     dp.include_router(feed_mod.router)
     dp.include_router(bot_admin.router)   # must come first (main router has a catch-all)
     dp.include_router(router)

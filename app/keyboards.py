@@ -34,7 +34,8 @@ BACK = lambda: B("« Main Menu", "m:main")  # noqa: E731
 
 def main_menu(is_admin: bool = False) -> InlineKeyboardMarkup:
     rows = [[B("➕ Add Target", "add", "success"), B("📋 My Watchlist", "wl:0", "primary")],
-            [B("📊 Stats", "st", "primary"), B("❓ Help", "help")]]
+            [B("📊 Stats", "st", "primary"), B("❓ Help", "help")],
+            [B("💎 Plans", "pl:plans", "success"), B("🎁 Refer & Earn", "pl:ref", "primary")]]
     if is_admin:
         rows.append([B("🛠 Admin Panel", "ad:home", "primary")])
     return kb(*rows)

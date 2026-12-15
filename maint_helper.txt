@@ -1,0 +1,18 @@
+MAINT_TEXT = ("🛠 <b>Under Maintenance</b>\n"
+              "<blockquote>The bot is being updated right now.\nPlease try again a little later.</blockquote>")
+_MAINT_PNG: dict = {}
+
+
+async def _maintenance_notice(event) -> None:
+    """Card + block-quoted text for normal users while maintenance mode is ON."""
+    if isinstance(event, CallbackQuery):
+        return await event.answer("🛠 Under maintenance - please try again later", show_alert=True)
+    try:
+        if "png" not in _MAINT_PNG:
+            _MAINT_PNG["png"] = await asyncio.to_thread(cards.section_card, "Maintenance", "We will be back shortly", "amber")
+        await event.answer_photo(BufferedInputFile(_MAINT_PNG["png"], filename="maintenance.png"), caption=MAINT_TEXT)
+    except Exception as e:
+        log.warning("maintenance card failed (%s) - text fallback", e)
+        await event.answer(MAINT_TEXT)
+
+

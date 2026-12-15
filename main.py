@@ -34,7 +34,9 @@ async def amain() -> None:
     engine.on_check = ctx.feed.on_check
     await userbot.start()
     from app.premium import setup as premium_setup
-    await premium_setup(bot, db)
+    await premium_setup(bot, db, dp)
+    from app.plans import setup as plans_setup
+    await plans_setup(db, dp)
 
     sched = Scheduler(db, engine, proxies)
     tasks = [
@@ -49,6 +51,8 @@ async def amain() -> None:
         server = uvicorn.Server(uvicorn.Config(app, host=cfg.PANEL_HOST, port=cfg.PANEL_PORT, log_level="warning"))
         tasks.append(asyncio.create_task(server.serve(), name="panel"))
         log.info("Web panel: http://%s:%s", cfg.PANEL_HOST, cfg.PANEL_PORT)
+    from app.broadcast import startup_notice
+    notice = asyncio.create_task(startup_notice(bot, db), name="startup-notice")
     log.info("Bot started — admin panel: send /admin to your bot")
     try:
         done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)

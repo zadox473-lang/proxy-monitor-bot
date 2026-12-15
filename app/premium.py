@@ -7,16 +7,20 @@ it is re-sent unchanged, so nothing is ever lost.
 """
 from __future__ import annotations
 
+import asyncio
+import contextvars
+import html as _html
 import json
 import logging
 import re
 
-from aiogram import F, Router
-from aiogram.filters import Command
+from aiogram import BaseMiddleware, F, Router
+from aiogram.filters import Command, CommandObject
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import BufferedInputFile, CallbackQuery, Message
 
+from . import cards
 from . import keyboards as K
 from .bot import ctx, safe_edit
 from .config import cfg
@@ -25,6 +29,10 @@ from .util import esc
 log = logging.getLogger(__name__)
 router = Router()
 STATE = {"on": False, "map": {}, "rx": None}
+OVERRIDES: dict = {}        # plain text of an original bot message -> your replacement (HTML)
+TRACK = contextvars.ContextVar("premium_track_chat", default=None)
+LAST: dict = {}             # chat id -> (plain text of the page the bot last showed there, is_caption)
+SET_CMD = re.compile(r"^/set(?:@\w+)?\s*", re.I)
 LINE = re.compile(r"^\s*(.+?)\s*[=:]\s*\[?\s*(\d{5,25})\s*\]?\s*$")
 
 
@@ -60,6 +68,18 @@ def parse_lines(text: str):
     return good, bad
 
 
+def plain(t) -> str:
+    """Comparable plain text: tags removed, entities decoded, whitespace collapsed."""
+    t = _html.unescape(re.sub(r"<[^>]+>", "", t or ""))
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def override(text):
+    if not OVERRIDES or not isinstance(text, str):
+        return text
+    return OVERRIDES.get(plain(text), text)
+
+
 def apply(text):
     if not (STATE["on"] and STATE["rx"]) or not isinstance(text, str) or "<tg-emoji" in text:
         return text
@@ -81,16 +101,52 @@ def _button(btn):
     return btn.model_copy(update={"text": rest, "icon_custom_emoji_id": STATE["map"][norm(mo.group(0))]})
 
 
+def _track(method) -> None:
+    """Remember the page the bot just showed to the user whose update is being handled (not background alerts)."""
+    cid = TRACK.get()
+    if cid is None or getattr(method, "chat_id", None) != cid:
+        return
+    txt = getattr(method, "text", None)
+    cap = txt is None
+    if cap:
+        txt = getattr(method, "caption", None) or getattr(getattr(method, "media", None), "caption", None)
+    p = plain(txt) if isinstance(txt, str) else ""
+    if p:
+        LAST[cid] = (p, cap)
+
+
+class TrackMW(BaseMiddleware):
+    """Marks the chat being handled, so /set knows which page is open."""
+    async def __call__(self, handler, event, data):
+        cid, txt = None, ""
+        try:
+            msg, cb = getattr(event, "message", None), getattr(event, "callback_query", None)
+            if msg is not None:
+                cid, txt = msg.chat.id, (msg.text or "")
+            elif cb is not None and getattr(cb, "message", None) is not None:
+                cid = cb.message.chat.id
+        except Exception:
+            cid = None
+        if cid is None or re.match(r"^/(set|unset|texts)\b", txt, re.I):
+            return await handler(event, data)
+        tok = TRACK.set(cid)
+        try:
+            return await handler(event, data)
+        finally:
+            TRACK.reset(tok)
+
+
 def patch_method(method) -> list:
     """Swap emoji in text / caption / media caption / inline buttons. Returns [(obj, attr, old)] to undo."""
-    if not (STATE["on"] and STATE["rx"]):
+    _track(method)
+    if not (OVERRIDES or (STATE["on"] and STATE["rx"])):
         return []
     pm = getattr(method, "parse_mode", None)
     undo = []
     if not (isinstance(pm, str) and pm.upper() != "HTML"):
         for attr in ("text", "caption"):
             old = getattr(method, attr, None)
-            new = apply(old)
+            new = apply(override(old))
             if isinstance(old, str) and new != old:
                 try:
                     setattr(method, attr, new)
@@ -99,15 +155,15 @@ def patch_method(method) -> list:
                     pass
         media = getattr(method, "media", None)
         cap = getattr(media, "caption", None)
-        if isinstance(cap, str) and apply(cap) != cap:
+        if isinstance(cap, str) and apply(override(cap)) != cap:
             try:
-                method.media = media.model_copy(update={"caption": apply(cap)})
+                method.media = media.model_copy(update={"caption": apply(override(cap))})
                 undo.append((method, "media", media))
             except Exception:
                 pass
     rm = getattr(method, "reply_markup", None)
     rows = getattr(rm, "inline_keyboard", None)
-    if rows:
+    if rows and STATE["on"] and STATE["rx"]:
         try:
             new_rows = [[_button(b) for b in row] for row in rows]
             if any(n is not o for nr, orow in zip(new_rows, rows) for n, o in zip(nr, orow)):
@@ -138,13 +194,17 @@ def make_middleware():
     return PremiumEmoji()
 
 
-async def setup(bot, db) -> None:
+async def setup(bot, db, dp=None) -> None:
     """Call once at startup (after the bot is built)."""
     try:
         set_map(json.loads(await db.sget("premium_map") or "{}"))
         STATE["on"] = (await db.sget("premium_on")) == "1"
+        OVERRIDES.clear()
+        OVERRIDES.update(json.loads(await db.sget("text_overrides") or "{}"))
         bot.session.middleware(make_middleware())
-        log.info("premium emoji: %s, %d mapped", "ON" if STATE["on"] else "off", len(STATE["map"]))
+        if dp is not None:
+            dp.update.outer_middleware(TrackMW())
+        log.info("premium emoji: %s, %d mapped, %d custom texts", "ON" if STATE["on"] else "off", len(STATE["map"]), len(OVERRIDES))
     except Exception:
         log.exception("premium emoji setup failed (continuing without it)")
 
@@ -302,3 +362,95 @@ async def cb_tog(c: CallbackQuery):
     text, kb = view()
     await safe_edit(c.message, text, kb)
     await c.answer("ON" if STATE["on"] else "OFF")
+
+
+# ------------------------------------------------------------------ /set : edit any fixed bot text
+async def _save_texts() -> None:
+    await ctx.db.sset("text_overrides", json.dumps(OVERRIDES, ensure_ascii=False))
+
+
+def _page(m: Message):
+    """(key, is_caption, how) - the message replied to, or else the page that is open in this chat."""
+    if getattr(m, "reply_to_message", None):
+        r = m.reply_to_message
+        if not getattr(getattr(r, "from_user", None), "is_bot", False):
+            return None, False, "reply"
+        return plain(getattr(r, "text", None) or getattr(r, "caption", None) or ""), bool(getattr(r, "photo", None)), "reply"
+    key, cap = LAST.get(getattr(getattr(m, "chat", None), "id", None), (None, False))
+    return key, cap, "page"
+
+
+def _caption_len(html_text: str) -> int:
+    return len(_html.unescape(re.sub(r"<[^>]+>", "", html_text or "")))
+
+
+async def _preview(m: Message, new: str, is_caption: bool) -> None:
+    """Show the new text exactly as the real message will be sent (photo caption or plain text)."""
+    if not is_caption:
+        return await m.answer(new)
+    if _caption_len(new) > 1024:
+        raise ValueError("A photo caption can be at most 1024 characters (this one has %d)." % _caption_len(new))
+    photo = getattr(getattr(m, "reply_to_message", None), "photo", None)
+    if photo:
+        return await m.answer_photo(photo[-1].file_id, caption=new)
+    png = await asyncio.to_thread(cards.section_card, "Preview", "", "purple")
+    await m.answer_photo(BufferedInputFile(png, filename="preview.png"), caption=new)
+
+
+@router.message(Command("set"))
+async def cmd_set(m: Message):
+    """/set <new text>  changes the page that is open (or the message you reply to).
+    Bold, block quotes, fonts and premium emoji you type are kept."""
+    if m.from_user.id not in cfg.ADMIN_IDS:
+        return
+    src, is_cap, how = _page(m)
+    new = SET_CMD.sub("", getattr(m, "html_text", None) or m.text or "", count=1).strip()
+    if not new or not src:
+        shown = f"\n\n📄 Open page: <i>{esc(src[:60])}…</i>" if src else ""
+        return await m.answer("✏️ <b>Edit a bot text</b>\n\nOpen the page you want to change, then send:\n"
+                              "<code>/set your new text</code>\n\nThat page's text is replaced. You can also swipe-reply to any bot "
+                              "message with /set. Bold, block quotes, fonts and premium emoji you type are kept.\n"
+                              "<code>/unset</code> restores the original, <code>/texts</code> lists your changes." + shown)
+    if len(new) > 3900:
+        return await m.answer("❌ That text is too long.")
+    try:
+        await _preview(m, new, is_cap)                        # also proves Telegram accepts the formatting
+    except Exception as e:
+        return await m.answer(f"❌ Telegram did not accept that text, nothing was saved:\n<code>{esc(str(e)[:200])}</code>")
+    if src not in OVERRIDES and len(OVERRIDES) >= 80:
+        return await m.answer("❌ Too many custom texts (80). Remove some with /unset.")
+    OVERRIDES[src] = new
+    await _save_texts()
+    await m.answer(f"✅ <b>Saved</b> for the page: <i>{esc(src[:60])}…</i>\nThe message above is how it will look.\n"
+                   "<i>Only texts that are always identical can be replaced. A message that contains a name, a count or a time "
+                   "changes every time, so it will not match. A photo caption can be at most 1024 characters.</i>")
+
+
+@router.message(Command("unset"))
+async def cmd_unset(m: Message):
+    if m.from_user.id not in cfg.ADMIN_IDS:
+        return
+    src, _cap, _how = _page(m)
+    if not src:
+        return await m.answer("Open the page (or reply to its message) and send /unset.")
+    # a replied message may already show the custom text, so also match the replacement's own text
+    key = next((k for k, v in OVERRIDES.items() if k == src or plain(v) == src), None)
+    if not key:
+        return await m.answer("❌ This page has no custom text.")
+    del OVERRIDES[key]
+    await _save_texts()
+    await m.answer("✅ Original text restored.")
+
+
+@router.message(Command("texts"))
+async def cmd_texts(m: Message, command: CommandObject):
+    if m.from_user.id not in cfg.ADMIN_IDS:
+        return
+    if (command.args or "").strip().lower() == "clear":
+        OVERRIDES.clear()
+        await _save_texts()
+        return await m.answer("✅ All custom texts removed.")
+    if not OVERRIDES:
+        return await m.answer("No custom texts yet. Open a page and send /set your text.")
+    lines = [f"{i}. <code>{esc(k[:50])}</code> → {esc(plain(v)[:50])}" for i, (k, v) in enumerate(OVERRIDES.items(), 1)]
+    await m.answer("📝 <b>Custom texts</b> (%d)\n\n%s\n\n<code>/texts clear</code> removes all." % (len(OVERRIDES), "\n".join(lines[:30])))
