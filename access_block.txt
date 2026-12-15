@@ -1,6 +1,0 @@
-        if row["is_allowed"] and not row["is_admin"] and await db.sget("maintenance") == "1":
-            if isinstance(event, CallbackQuery):
-                await event.answer("🛠 Maintenance - please try again later", show_alert=True)
-            else:
-                await event.answer("🛠 <b>Maintenance</b>\nThe bot is being updated right now. Please try again a little later.")
-            return

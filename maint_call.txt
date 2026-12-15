@@ -1,3 +1,0 @@
-        if row["is_allowed"] and not row["is_admin"] and await db.sget("maintenance") == "1":
-            await _maintenance_notice(event)
-            return
