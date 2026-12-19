@@ -24,7 +24,8 @@ ACCENT = {"red": (255, 82, 99), "green": (52, 211, 120), "amber": (255, 184, 48)
 PLATFORM_COLOR = {"instagram": (232, 62, 140), "facebook": (40, 128, 255),
                   "tiktok": (37, 244, 238), "telegram": (42, 171, 238)}
 PLATFORM_NAME = {"instagram": "INSTAGRAM", "facebook": "FACEBOOK", "tiktok": "TIKTOK", "telegram": "TELEGRAM"}
-TYPE_NAME = {"account": "ACCOUNT", "reel": "REEL / POST", "story": "STORY", "channel": "CHANNEL"}
+TYPE_NAME = {"account": "ACCOUNT", "reel": "REEL / POST", "story": "STORY", "channel": "CHANNEL",
+             "verify": "VERIFICATION", "bot": "BOT"}
 BG_TOP, BG_BOT = (8, 11, 17), (17, 26, 38)
 TXT, MUT = (238, 242, 248), (138, 150, 170)
 LINE, TILE, TILE_LINE, CHIP = (44, 56, 74), (26, 36, 50), (50, 63, 82), (30, 41, 56)
@@ -288,12 +289,12 @@ def _identity(t: dict, snap: dict, meta: dict) -> tuple[str, str, str]:
     if ty == "story":
         h = meta.get("handle", "")
         return clean(snap.get("full_name") or t.get("display_name"), h) or h, f"@{h}", f"Story ID {meta.get('story_id', '')}"
-    if ty == "account":
+    if ty in ("account", "verify"):
         u = snap.get("username") or t["norm"]
         if p == "facebook":
             return clean(snap.get("full_name") or t.get("display_name"), "Facebook page"), clean(t["value"].split("facebook.com/")[-1])[:40], ""
         return clean(snap.get("full_name") or t.get("display_name"), u), f"@{u}", ""
-    if ty == "channel":
+    if ty in ("channel", "bot"):
         u = snap.get("username") or t["norm"]
         return clean(snap.get("title") or t.get("display_name"), u), (f"@{u}" if not u.startswith("+") else "invite link"), ""
     owner = snap.get("owner") or ""
@@ -322,7 +323,13 @@ def card_for_event(t: dict, event: str, o, extra: dict | None = None, avatar: by
 
     if event == "added":
         tiles = [("Check every", f"{interval_min or '—'} min", True)]
-        if ty == "account":
+        if ty == "verify":
+            vv = snap.get("verified")
+            tiles += [("Blue tick", "VERIFIED" if vv else ("NOT VERIFIED" if vv is False else "—"), False),
+                      ("Followers", _num(fol), False), ("Posts", _num(posts), False)]
+        elif ty == "bot":
+            tiles += [("Bot status", "ONLINE", False)]
+        elif ty == "account":
             tiles += [("Followers", _num(fol), False), ("Following", _num(fing), False), ("Posts", _num(posts), False)]
         elif ty == "channel":
             tiles += [("Subscribers", _num(snap.get("subscribers")), False)]
@@ -339,6 +346,16 @@ def card_for_event(t: dict, event: str, o, extra: dict | None = None, avatar: by
             tiles += [("Followers", _num(fol), False), ("Following", _num(fing), False), ("Posts", _num(posts), False)]
         return render(accent="green", pill="RESTORED", headline="BACK ONLINE", sub="Account / content is live again",
                       tiles=tiles, badge="check", footer_left=f"Back at {_dt(time.time())}  ·  {src}", **kw)
+
+    if event == "changed" and ty == "verify":
+        gained = any("GAINED" in c for c in extra.get("changes", []))
+        return render(accent="blue" if gained else "amber", pill="BLUE TICK" if gained else "TICK LOST",
+                      headline="BLUE TICK GAINED" if gained else "BLUE TICK REMOVED",
+                      sub="The account is now verified" if gained else "The account is no longer verified",
+                      tiles=[("Watching for", _dur(time.time() - t["added_at"]), True),
+                             ("Blue tick", "VERIFIED" if gained else "REMOVED", False),
+                             ("Followers", _num(fol), False), ("Posts", _num(posts), False)],
+                      badge="check" if gained else "x", footer_left=f"{foot}  →  {_dt(time.time())}  ·  {src}", **kw)
 
     if event == "changed":
         return render(accent="purple", pill="CHANGE", headline="PROFILE CHANGED",
@@ -367,6 +384,10 @@ def card_for_event(t: dict, event: str, o, extra: dict | None = None, avatar: by
                  "private": ("amber", "PRIVATE", "WENT PRIVATE", "Profile ab private ho gayi", "clock"),
                  "inaccessible": ("amber", "NO ACCESS", "NOT ACCESSIBLE", "The account cannot be accessed", "x"),
                  "restricted": ("amber", "RESTRICTED", "RESTRICTED", "The account has been restricted", "x")}
+    elif ty == "bot":
+        table = {"banned": ("red", "NOT FOUND", "BOT NOT FOUND", "Bot banned / deleted / username changed", "x"),
+                 "inaccessible": ("amber", "NO ACCESS", "NOT ACCESSIBLE", "The bot cannot be accessed", "x"),
+                 "restricted": ("amber", "RESTRICTED", "RESTRICTED", "Telegram applied a restriction", "x")}
     elif ty == "channel":
         tiles += [("Subscribers", _num(snap.get("subscribers")), False)]
         table = {"banned": ("red", "NOT FOUND", "CHANNEL NOT FOUND", "Channel banned / deleted / username changed", "x"),
@@ -390,15 +411,20 @@ def _story_prog(t, meta, ty):
 
 # ------------------------------------------------------------------ profile / owner card
 def profile_card(name: str, uid, role: str, tiles: list[tuple[str, str]], status_line: str = "ONLINE",
-                 avatar: bytes | None = None, sub: str = "", username: str | None = None) -> bytes:
+                 avatar: bytes | None = None, sub: str = "", username: str | None = None, banner=None) -> bytes:
     ac = {"OWNER": ACCENT["purple"], "ADMIN": ACCENT["green"]}.get(role.upper(), ACCENT["blue"])
+    badge = role.upper()
+    if banner:
+        ac = ACCENT.get(banner[3], ac)
+        if len(banner) > 4 and banner[4] and badge not in ("OWNER", "ADMIN"):
+            badge = banner[4]
     img = _background(ac)
     d = ImageDraw.Draw(img, "RGBA")
     _rr(d, (14, 14, W - 14, H - 14), 34, outline=LINE, width=2)
     _t(d, (PAD, 66), "SOCIAL MEDIA BAN STATUS TRACKER", "SemiBold", 19, MUT, anchor="lm")
-    pw = int(d.textlength(role.upper(), font=_font("ExtraBold", 20)) / S) + 52
+    pw = int(d.textlength(badge, font=_font("ExtraBold", 20)) / S) + 52
     _rr(d, (W - PAD - pw, 44, W - PAD, 88), 22, fill=ac + (255,))
-    _t(d, (W - PAD - pw / 2, 66), role.upper(), "ExtraBold", 20, (12, 16, 24), anchor="mm")
+    _t(d, (W - PAD - pw / 2, 66), badge, "ExtraBold", 20, (12, 16, 24), anchor="mm")
     name = clean(name)
     if len(name) < 2:                                   # unreadable styled name -> fall back to @username
         name = clean(username) or name or "User"
@@ -410,9 +436,20 @@ def profile_card(name: str, uid, role: str, tiles: list[tuple[str, str]], status
     if sub:
         _t(d, (tx, 258), sub, "Regular", 22, MUT, max_w=W - tx - PAD, min_size=14)
     d.line((PAD * S, 322 * S, (W - PAD) * S, 322 * S), fill=LINE, width=S)
-    _t(d, (PAD, 344), "WELCOME BACK" if role.upper() in ("OWNER", "ADMIN") else "WELCOME", "ExtraBold", 40, TXT, max_w=W - 2 * PAD)
-    _t(d, (PAD, 394), "Real-time ban & removal monitoring for Instagram, Facebook, TikTok and Telegram",
-       "Regular", 21, MUT, max_w=W - 2 * PAD, min_size=15)
+    if banner:
+        head, subl, prog, col = banner[:4]
+        c = ACCENT.get(col, ac)
+        _rr(d, (PAD, 346, PAD + 14, 380), 7, fill=c + (255,))
+        _t(d, (PAD + 30, 344), head, "ExtraBold", 40, c, max_w=W - 2 * PAD - 30, min_size=24)
+        _t(d, (PAD, 392), subl, "Medium", 21, TXT, max_w=W - 2 * PAD, min_size=14)
+        if prog is not None:
+            _rr(d, (PAD, 424, W - PAD, 434), 5, fill=LINE)
+            if prog > 0.01:
+                _rr(d, (PAD, 424, PAD + max(14, int((W - 2 * PAD) * min(1.0, prog))), 434), 5, fill=c + (255,))
+    else:
+        _t(d, (PAD, 344), "WELCOME BACK" if role.upper() in ("OWNER", "ADMIN") else "WELCOME", "ExtraBold", 40, TXT, max_w=W - 2 * PAD)
+        _t(d, (PAD, 394), "Real-time ban & removal monitoring for Instagram, Facebook, TikTok and Telegram",
+           "Regular", 21, MUT, max_w=W - 2 * PAD, min_size=15)
     _tiles(d, 448, [(a, b, i == 0) for i, (a, b) in enumerate(tiles[:4])], ac, h=104)
     d.ellipse((PAD * S, (H - 48) * S, (PAD + 16) * S, (H - 32) * S), fill=ACCENT["green"] + (255,))
     _t(d, (PAD + 28, H - 40), f"Global status: {status_line}", "SemiBold", 19, TXT, anchor="lm")

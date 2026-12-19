@@ -42,6 +42,10 @@ class PM(StatesGroup):
     rm = State()
 
 
+SEED_EMOJI = {"👻": "5904461493667114040", "🐙": "5917812747399078695", "📺": "5917816101768536756",
+              "🐦": "5309926458125203145", "📌": "5256149138252246455"}      # Snapchat, GitHub, YouTube, X, Pinterest
+
+
 def norm(e: str) -> str:
     return e.replace("️", "").strip()
 
@@ -197,6 +201,12 @@ def make_middleware():
 async def setup(bot, db, dp=None) -> None:
     """Call once at startup (after the bot is built)."""
     try:
+        if (await db.sget("premium_seed_v1")) != "1":        # one-time: premium icons for the new platform buttons
+            _mp = json.loads(await db.sget("premium_map") or "{}")
+            for _k, _v in SEED_EMOJI.items():
+                _mp.setdefault(_k, _v)
+            await db.sset("premium_map", json.dumps(_mp, ensure_ascii=False))
+            await db.sset("premium_seed_v1", "1")
         set_map(json.loads(await db.sget("premium_map") or "{}"))
         STATE["on"] = (await db.sget("premium_on")) == "1"
         OVERRIDES.clear()

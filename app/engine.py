@@ -21,9 +21,10 @@ log = logging.getLogger(__name__)
 # (platform, ttype) -> default interval minutes
 DEFAULT_IV = {
     ("instagram", "account"): 5, ("instagram", "reel"): 15, ("instagram", "story"): 15,
+    ("instagram", "verify"): 30,
     ("facebook", "account"): 15, ("facebook", "reel"): 30,
     ("tiktok", "account"): 10, ("tiktok", "reel"): 30,
-    ("telegram", "channel"): 10,
+    ("telegram", "channel"): 10, ("telegram", "bot"): 15,
 }
 SUPPORTED = set(DEFAULT_IV)
 # shown in bot but not possible with current APIs (no endpoint exists in docs)
@@ -64,6 +65,9 @@ def normalize_target(platform: str, ttype: str, raw: str) -> dict:
         if not re.fullmatch(r"[a-z0-9._]{1,30}", u) or u in ("p", "reel", "reels", "stories", "explore"):
             raise ValueError("Invalid Instagram username. Example: eluvieon")
         return {"norm": u, "value": u, "display": f"@{u}", "meta": {}}
+
+    if platform == "instagram" and ttype == "verify":
+        return normalize_target("instagram", "account", raw)           # same username rules
 
     if platform == "instagram" and ttype == "reel":
         m = re.search(r"instagram\.com/(?:[A-Za-z0-9._]+/)?(?:reels?|p|tv)/([A-Za-z0-9_-]+)", raw)
@@ -128,6 +132,13 @@ def normalize_target(platform: str, ttype: str, raw: str) -> dict:
             raise ValueError("Invalid channel username. Example: @example_channel")
         return {"norm": u.lower(), "value": u, "display": f"@{u}", "meta": {}}
 
+    if platform == "telegram" and ttype == "bot":
+        m = re.search(r"(?:t\.me|telegram\.me)/([A-Za-z][A-Za-z0-9_]{2,31})", raw)
+        u = (m.group(1) if m else raw).lstrip("@").strip("/ ")
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{2,31}", u) or not u.lower().endswith("bot"):
+            raise ValueError("Invalid bot username (it must end with 'bot'). Example: @example_bot")
+        return {"norm": u.lower(), "value": u, "display": f"@{u}", "meta": {}}
+
     raise ValueError("Unsupported")
 
 
@@ -188,6 +199,14 @@ class Engine:
 
         if (p, ty) == ("instagram", "account"):
             return await self._private_ig(t["norm"])
+        if (p, ty) == ("instagram", "verify"):
+            # blue-tick watch: your private API first (2 attempts), paid APIs only if both fail
+            o = await self.fetch_profile(t["norm"])
+            if o.kind != "ok":
+                return Outcome("error", o.source, detail=f"profile check: {o.kind} {o.detail or ''}".strip()[:150])
+            if (o.data or {}).get("verified") is None:
+                return Outcome("error", o.source, detail="the source did not report the verification status")
+            return o
         if (p, ty) == ("instagram", "reel"):
             # Liveness: userbot -> downloader bot (stable). Details (owner/title) come from SocialCrawl at add time.
             story_bot = (await self.db.sget("story_bot")) or "instagram_load_bot"
@@ -213,6 +232,8 @@ class Engine:
             return await providers.sc_content(sc, p, t["value"]) if sc else no_key
         if (p, ty) == ("telegram", "channel"):
             return await self.userbot.check_channel(t["norm"])
+        if (p, ty) == ("telegram", "bot"):
+            return await self.userbot.check_bot(t["norm"])
         return Outcome("error", "internal", detail=f"unsupported {p}/{ty}")
 
     async def confirm(self, t: dict) -> Outcome | None:
@@ -416,4 +437,9 @@ class Engine:
                 out.append("🔓 Account is now PUBLIC")
             if old.get("verified") is False and d.get("verified") is True:
                 out.append("✔️ Account got VERIFIED")
+        if t["ttype"] == "verify":
+            if old.get("verified") is False and d.get("verified") is True:
+                out.append("🔵 Blue tick GAINED: the account is now VERIFIED")
+            if old.get("verified") is True and d.get("verified") is False:
+                out.append("⚪ Blue tick REMOVED: the account is no longer verified")
         return out

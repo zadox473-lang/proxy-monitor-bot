@@ -36,9 +36,11 @@ class Scheduler:
                 now = time.time()
                 conc = await self.db.sget_int("concurrency", 5)
                 sem = asyncio.Semaphore(max(1, conc))
+                from . import trial as _tr
+                extra_sql, extra_args = await _tr.due_filter(self.db, int(now))
                 due = await self.db.q(
-                    "SELECT id FROM targets WHERE is_active=1 AND paused=0 AND (next_check_at IS NULL OR next_check_at<=?) "
-                    "ORDER BY next_check_at LIMIT 100", (int(now),))
+                    "SELECT id FROM targets WHERE is_active=1 AND paused=0" + extra_sql + " AND (next_check_at IS NULL OR next_check_at<=?) "
+                    "ORDER BY next_check_at LIMIT 100", extra_args + (int(now),))
                 for r in due:
                     tid = r["id"]
                     if tid in self._running:

@@ -42,7 +42,7 @@ for _obs in (router.message, router.callback_query):
     _obs.middleware(Access())
     _obs.middleware(AdminOnly())
 
-TYPE_ICON = {"account": "👤", "reel": "🎬", "story": "📖", "channel": "📢"}
+TYPE_ICON = {"account": "👤", "reel": "🎬", "story": "📖", "channel": "📢", "verify": "✔️", "bot": "🤖"}
 STATUS_TEXT = {"banned": "🔴 BANNED", "private": "🔒 PRIVATE", "inaccessible": "⛔ NOT ACCESSIBLE",
                "restricted": "⚠️ RESTRICTED", "deleted": "🗑 REMOVED", "removed_early": "🗑 REMOVED EARLY",
                "expired": "⌛ EXPIRED"}
@@ -96,7 +96,7 @@ def _line(t: dict, now: float) -> str:
         if t["fails"]:
             stat = f"🟡 Re-checking ({t['fails']} fail)"
         else:
-            stat = "🟢 Live" if t["ttype"] != "channel" else "🟢 Exists"
+            stat = "🟢 Live" if t["ttype"] not in ("channel", "bot") else "🟢 Exists"
         left = story_left(t)
         if left and left != "expired":
             stat += f" · ⏳ {left} left"
@@ -134,13 +134,16 @@ class Feed:
             stat = "⌛ <b>EXPIRED</b> — 24 hours completed (natural expiry, not a ban)"
         elif o.kind == "ok":
             stat = {"story": "✅ <b>Story is ALIVE</b>", "reel": "✅ <b>Reel is LIVE</b>",
-                    "channel": "✅ <b>Channel exists</b>"}.get(ty, "✅ <b>Account is LIVE</b>")
+                    "channel": "✅ <b>Channel exists</b>", "bot": "✅ <b>Bot exists</b>",
+                    "verify": "✅ <b>Profile checked</b>"}.get(ty, "✅ <b>Account is LIVE</b>")
             if ev == "back_online":
                 stat = "🟢 <b>BACK ONLINE</b>"
             d = o.data or {}
             extra = []
             if ty == "account" and d.get("followers") is not None:
                 extra.append(f"👥 {int(d['followers']):,} followers")
+            if ty == "verify" and d.get("verified") is not None:
+                extra.append("✔️ Blue tick: Verified" if d["verified"] else "✖ Blue tick: Not verified")
             left = story_left(t)
             if left and left != "expired":
                 extra.append(f"⏳ {left} left of 24h")

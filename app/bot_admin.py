@@ -116,7 +116,7 @@ def home_kb(maint: bool = False):
                 [K.B("📡 Status Feed (channel / group)", "ad:fd", "primary")],
                 [K.B("💎 Premium Emoji", "ad:pm", "primary")],
                 [K.B("💎 Plans & Referral", "ad:pl", "success"), K.B("📦 Backup", "ad:bk", "primary")],
-                [K.B("📢 Broadcast", "ad:bc", "danger")],
+                [K.B("📢 Broadcast", "ad:bc", "danger"), K.B("🔒 Paywall & Trial", "ad:tw", "primary")],
                 [K.B("🔴 Maintenance Mode: ON" if maint else "🟢 Maintenance Mode: OFF", "ad:mt", "danger" if maint else "success")],
                 [K.BACK()])
 

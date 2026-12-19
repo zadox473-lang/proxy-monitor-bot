@@ -3,3 +3,11 @@ data/
 __pycache__/
 venv/
 backup_before_*
+*.db
+*.session
+*.session-journal
+myenv/
+*.pyc
+*.bak
+*.zip
+social_monitor_settings_*.json

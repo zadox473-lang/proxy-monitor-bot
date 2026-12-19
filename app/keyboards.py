@@ -41,20 +41,30 @@ def main_menu(is_admin: bool = False) -> InlineKeyboardMarkup:
     return kb(*rows)
 
 
+SOON = {"snapchat": ("👻", "Snapchat"), "x": ("🐦", "X (Twitter)"), "youtube": ("📺", "YouTube"),
+        "github": ("🐙", "GitHub"), "pinterest": ("📌", "Pinterest")}
+
+
 def platforms() -> InlineKeyboardMarkup:
     return kb([B("📸 Instagram", "pf:instagram", "primary"), B("📘 Facebook", "pf:facebook", "primary")],
-              [B("🎵 TikTok", "pf:tiktok", "primary"), B("✈️ Telegram Channel", "ty:telegram:channel", "primary")],
+              [B("🎵 TikTok", "pf:tiktok", "primary"), B("✈️ Telegram", "pf:telegram", "primary")],
+              [B("👻 Snapchat", "soon:snapchat"), B("🐦 X (Twitter)", "soon:x")],
+              [B("📺 YouTube", "soon:youtube"), B("🐙 GitHub", "soon:github")],
+              [B("📌 Pinterest", "soon:pinterest")],
               [BACK()])
 
 
 def types(platform: str) -> InlineKeyboardMarkup:
     rows = []
-    labels = {"account": "👤 Account / ID", "reel": "🎬 Reel / Video", "story": "📖 Story"}
-    for ty, lab in labels.items():
+    labels = {"account": "👤 Account / ID", "reel": "🎬 Reel / Video", "story": "📖 Story",
+              "verify": "✔️ Verification (Blue Tick)", "channel": "📢 Channel", "bot": "🤖 Bot"}
+    order = {"instagram": ["account", "reel", "story", "verify"], "telegram": ["channel", "bot"]}
+    for ty in order.get(platform, ["account", "reel", "story"]):
+        lab = labels[ty]
         if (platform, ty) in UNSUPPORTED_NOTE:
             rows.append([B(f"{lab} (soon)", f"ty:{platform}:{ty}")])
         else:
-            rows.append([B(lab, f"ty:{platform}:{ty}", "success" if ty == "account" else "primary")])
+            rows.append([B(lab, f"ty:{platform}:{ty}", "success" if ty in ("account", "channel") else "primary")])
     rows.append([B("« Back", "add")])
     return kb(*rows)
 

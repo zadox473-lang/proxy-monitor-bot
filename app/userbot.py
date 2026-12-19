@@ -162,6 +162,40 @@ class Userbot:
                 return Outcome("error", "userbot", detail=f"FloodWait {secs}s")
             return Outcome("error", "userbot", detail=f"{name}: {str(e)[:120]}")
 
+    # ------------------------------------------------------------ Telegram bot check
+    async def check_bot(self, norm: str) -> Outcome:
+        if not self.client:
+            return Outcome("error", "userbot", detail="Userbot is not logged in (Admin Panel → Userbot)")
+        if time.time() < self._flood_until:
+            return Outcome("error", "userbot", detail=f"FloodWait active ({int(self._flood_until - time.time())}s left)")
+        from telethon.tl import functions
+        try:
+            res = await self.client(functions.contacts.ResolveUsernameRequest(username=norm))
+            uid = getattr(getattr(res, "peer", None), "user_id", None)
+            u = next((x for x in (getattr(res, "users", None) or []) if getattr(x, "id", None) == uid), None) if uid else None
+            if u is None:
+                return Outcome("gone", "userbot", detail="this username is not a bot any more (it is a channel / group)")
+            if getattr(u, "deleted", False):
+                return Outcome("gone", "userbot", detail="account deleted")
+            if not getattr(u, "bot", False):
+                return Outcome("gone", "userbot", detail="this username now belongs to a normal user, not a bot")
+            data = {"title": getattr(u, "first_name", None), "username": getattr(u, "username", None) or norm,
+                    "scam": bool(getattr(u, "scam", False)), "fake": bool(getattr(u, "fake", False))}
+            if getattr(u, "restricted", False):
+                reasons = getattr(u, "restriction_reason", None) or []
+                why = ", ".join(f"{getattr(r, 'platform', '')}:{getattr(r, 'reason', '')}" for r in reasons) or "restricted"
+                return Outcome("restricted", "userbot", data, detail=why)
+            return Outcome("ok", "userbot", data)
+        except Exception as e:
+            name = type(e).__name__
+            if name in ("UsernameNotOccupiedError", "UsernameInvalidError"):
+                return Outcome("gone", "userbot", detail=name)
+            if name == "FloodWaitError":
+                secs = int(getattr(e, "seconds", 60))
+                self._flood_until = time.time() + secs
+                return Outcome("error", "userbot", detail=f"FloodWait {secs}s")
+            return Outcome("error", "userbot", detail=f"{name}: {str(e)[:120]}")
+
     # ------------------------------------------------------------ story check through a Telegram downloader bot
     NOT_FOUND_WORDS = ("not found", "unavailable", "no media", "could not", "couldn't", "invalid", "private")
 

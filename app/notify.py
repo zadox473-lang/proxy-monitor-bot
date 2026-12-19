@@ -11,7 +11,8 @@ PLATFORM = {
     "instagram": ("📸", "Instagram"), "facebook": ("📘", "Facebook"),
     "tiktok": ("🎵", "TikTok"), "telegram": ("✈️", "Telegram"),
 }
-TYPE_LABEL = {"account": "Account", "reel": "Reel", "story": "Story", "channel": "Channel"}
+TYPE_LABEL = {"account": "Account", "reel": "Reel", "story": "Story", "channel": "Channel",
+              "verify": "Verification", "bot": "Bot"}
 SOURCE_LABEL = {"private_api": "Proxy Api", "socialcrawl": "SocialCrawl", "hasdata": "HasData",
                 "userbot": "Userbot", "timer": "Timer", "storybot": "Story Bot"}
 STATUS_EMOJI = {"active": "🟢", "banned": "🔴", "private": "🔒", "inaccessible": "⛔", "restricted": "⚠️",
@@ -54,7 +55,7 @@ def _details(t: dict, d: dict | None = None) -> list[str]:
     d = {**snap, **(d or {})}
     ty, meta = t["ttype"], _meta(t)
     L: list[str] = []
-    if ty == "account":
+    if ty in ("account", "verify"):
         L.append(f"<b>Username:</b> @{esc(d.get('username') or t['norm'])}" if t["platform"] != "facebook"
                  else f"<b>Page/Profile:</b> {esc(t['value'])}")
         if t.get("display_name") or d.get("full_name"):
@@ -72,10 +73,12 @@ def _details(t: dict, d: dict | None = None) -> list[str]:
             L.append(f"<b>Likes:</b> {fmt_num(d['likes'])}")
         if d.get("private") is not None:
             L.append(f"<b>Private:</b> {'Yes' if d['private'] else 'No'}")
-        if d.get("verified"):
+        if ty == "verify" and d.get("verified") is not None:
+            L.append("<b>Blue tick:</b> " + ("✔️ Verified" if d["verified"] else "✖ Not verified"))
+        elif d.get("verified"):
             L.append("<b>Verified:</b> Yes ✔️")
-    elif ty == "channel":
-        L.append(f"<b>Channel:</b> {esc(d.get('title') or t.get('display_name') or t['value'])}")
+    elif ty in ("channel", "bot"):
+        L.append(f"<b>{'Bot' if ty == 'bot' else 'Channel'}:</b> {esc(d.get('title') or t.get('display_name') or t['value'])}")
         if d.get("username") or t["norm"][0] != "+":
             L.append(f"<b>Username:</b> @{esc(d.get('username') or t['norm'])}")
         if d.get("subscribers") is not None:
@@ -156,6 +159,9 @@ _DOWN_TITLE = {
     ("channel", "banned"): ("🚫 CHANNEL NOT FOUND", "Channel banned / deleted / username changed"),
     ("channel", "inaccessible"): ("⛔ CHANNEL NOT ACCESSIBLE", "Private or banned for the userbot"),
     ("channel", "restricted"): ("⚠️ CHANNEL RESTRICTED", "Telegram applied a restriction"),
+    ("bot", "banned"): ("🚫 BOT NOT FOUND", "Bot banned / deleted / username changed"),
+    ("bot", "inaccessible"): ("⛔ BOT NOT ACCESSIBLE", ""),
+    ("bot", "restricted"): ("⚠️ BOT RESTRICTED", "Telegram applied a restriction"),
 }
 
 
@@ -194,6 +200,13 @@ def build_back_online(t: dict, o: Outcome | None, extra: dict) -> str:
 
 
 def build_changed(t: dict, o: Outcome | None, extra: dict) -> str:
+    if t["ttype"] == "verify":
+        gained = any("GAINED" in c for c in extra["changes"])
+        L = [f"<b>{'🔵 BLUE TICK GAINED' if gained else '⚪ BLUE TICK REMOVED'}</b>", _head(t), ""] + extra["changes"] + [""]
+        L += _details(t, o.data if o else None)
+        L += ["", f"⏱ <b>Watching since:</b> {fmt_duration(time.time() - t['added_at'])}",
+              f"🚨 <b>Detected At:</b> {fmt_dt(time.time())}", f"🔎 <b>Source:</b> {_src(o)}"]
+        return "\n".join(L)
     L = ["<b>🔔 PROFILE CHANGE</b>", _head(t), ""] + extra["changes"] + [""] + _details(t, o.data if o else None)
     return "\n".join(L)
 
@@ -230,7 +243,7 @@ def build_list_line(t: dict) -> str:
     pe = PLATFORM.get(t["platform"], ("🔔", ""))[0]
     left = story_left(t)
     tail = f" ⏳{left}" if left and left != "expired" and not t["paused"] and st == "active" else ""
-    name = t["value"] if t["ttype"] in ("account", "channel") else _short(t)
+    name = t["value"] if t["ttype"] in ("account", "channel", "verify", "bot") else _short(t)
     return f"{e} {pe} {TYPE_LABEL.get(t['ttype'])[:1]} • {name[:28]}{tail}"
 
 

@@ -37,12 +37,15 @@ async def amain() -> None:
     await premium_setup(bot, db, dp)
     from app.plans import setup as plans_setup
     await plans_setup(db, dp)
+    from app import trial as trial_mod
+    await trial_mod.setup(db)
 
     sched = Scheduler(db, engine, proxies)
     tasks = [
         asyncio.create_task(sched.run(), name="scheduler"),
         asyncio.create_task(dp.start_polling(bot, handle_signals=False), name="bot"),
         asyncio.create_task(ctx.feed.run(), name="feed"),
+        asyncio.create_task(trial_mod.run(bot, db), name="trial"),
     ]
     if cfg.PANEL_ENABLED:       # optional web panel (off by default; admin panel is inside the bot: /admin)
         import uvicorn

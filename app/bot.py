@@ -56,10 +56,22 @@ PROMPTS = {
     ("facebook", "reel"): "Send the Facebook Reel link",
     ("tiktok", "account"): "Send the TikTok username\nExample: <code>@username</code>",
     ("tiktok", "reel"): "Send the TikTok video link",
+    ("instagram", "verify"): "Send the Instagram username to watch its <b>blue tick</b>\n"
+                             "You get an alert when it becomes verified, or when a verified account loses the tick.\n"
+                             "Example: <code>eluvieon</code> or <code>@eluvieon</code>",
+    ("telegram", "bot"): "Send the bot username or link\nExample: <code>@example_bot</code> or <code>t.me/example_bot</code>",
     ("telegram", "channel"): "Send the channel username or link\nExample: <code>@example_channel</code> or <code>t.me/+invite</code>",
 }
 WELCOME = ("👋 <b>Social Monitor</b>\n\nMonitor Instagram • Facebook • TikTok • Telegram channels.\n"
            "Get a detailed alert, including the time frame, as soon as a ban or removal occurs.\n\nChoose an option below:")
+# shown only to a user who has not claimed the free trial yet (paywall ON)
+WELCOME_NEW = ("🚀 <b>Welcome to Social Monitor</b>\n═══════════════════════\n"
+               "<blockquote>Your personal watchdog for social profiles. Sit back while our system watches your accounts round the clock.</blockquote>\n"
+               "🔔 <b>Instant Ban Alerts</b>\n🟢 <b>Live Recovery Notifications</b>\n"
+               "<blockquote>• Instagram      • Facebook\n• TikTok            • Telegram Channels / Bots\n"
+               "• Snapchat         • X (Twitter)\n• YouTube          • GitHub\n• Pinterest\n"
+               "<i>Snapchat, X, YouTube, GitHub and Pinterest are coming soon.</i></blockquote>\n"
+               "🎁 <b>Start with a 12-Hour Free Trial</b>\nTap below to activate, or open the guide.")
 HELP = ("❓ <b>Help</b>\n\n"
         "• <b>Add Target</b> → choose a platform and type, then send the username or link.\n"
         "• Before confirming a ban, the bot re-checks 2-3 times to avoid false alerts.\n"
@@ -179,7 +191,7 @@ class Access(BaseMiddleware):
         is_env_admin = u.id in cfg.ADMIN_IDS
         if not row:
             await db.x("INSERT INTO users(tg_id,username,full_name,is_admin,is_allowed,created_at) VALUES(?,?,?,?,?,?)",
-                       (u.id, u.username, u.full_name, int(is_env_admin), int(is_env_admin or await db.sget("open_mode") == "1"), int(time.time())))
+                       (u.id, u.username, u.full_name, int(is_env_admin), int(is_env_admin or await db.sget("open_mode") == "1" or await db.sget("paywall_on") == "1"), int(time.time())))
             row = await db.one("SELECT * FROM users WHERE tg_id=?", (u.id,))
         elif is_env_admin and not (row["is_admin"] and row["is_allowed"]):
             await db.update("users", u.id, "tg_id", is_admin=1, is_allowed=1)
@@ -224,43 +236,50 @@ async def welcome_png(user: dict, tg_user) -> bytes:
                 photo = buf.getvalue()
         except Exception:
             pass
+        from . import trial as _tr
+        _st = await _tr.state(ctx.db, user)
+        banner = await _tr.banner(ctx.db, _st) if _st["kind"] == "new" else None             # everybody else keeps the usual card
         return await asyncio.to_thread(cards.profile_card, tg_user.full_name, tg_user.id,
                                        ("OWNER" if tg_user.id in cfg.ADMIN_IDS else "ADMIN") if user["is_admin"] else "USER", tiles, "ONLINE", photo,
-                                       username=tg_user.username)
+                                       username=tg_user.username, banner=banner)
 
 
 @router.message(CommandStart())
 @router.message(Command("menu"))
 async def cmd_start(m: Message, state: FSMContext, user: dict):
     await state.clear()
-    kb = K.main_menu(bool(user["is_admin"]))
+    from . import trial as _tr
+    kb = await _tr.welcome_kb(ctx.db, user)
+    wtxt = WELCOME_NEW if (await _tr.state(ctx.db, user))["kind"] == "new" else WELCOME
     try:
         png = await welcome_png(user, m.from_user)
-        await m.answer_photo(BufferedInputFile(png, "card.png"), caption=WELCOME, reply_markup=kb)
+        await m.answer_photo(BufferedInputFile(png, "card.png"), caption=wtxt, reply_markup=kb)
     except Exception as e:
         log.warning("welcome card failed (%s)", e)
-        await m.answer(WELCOME, reply_markup=kb)
+        await m.answer(wtxt, reply_markup=kb)
 
 
 @router.callback_query(F.data == "m:main")
 async def cb_main(c: CallbackQuery, state: FSMContext, user: dict):
     await state.clear()
-    kb = K.main_menu(bool(user["is_admin"]))
+    from . import trial as _tr
+    kb = await _tr.welcome_kb(ctx.db, user)
+    wtxt = WELCOME_NEW if (await _tr.state(ctx.db, user))["kind"] == "new" else WELCOME
     try:
         if getattr(c.message, "photo", None):
             png = await welcome_png(user, c.from_user)
-            await c.message.edit_media(InputMediaPhoto(media=BufferedInputFile(png, "card.png"), caption=WELCOME, parse_mode="HTML"),
+            await c.message.edit_media(InputMediaPhoto(media=BufferedInputFile(png, "card.png"), caption=wtxt, parse_mode="HTML"),
                                        reply_markup=kb)
         else:
             png = await welcome_png(user, c.from_user)
-            await c.message.answer_photo(BufferedInputFile(png, "card.png"), caption=WELCOME, reply_markup=kb)
+            await c.message.answer_photo(BufferedInputFile(png, "card.png"), caption=wtxt, reply_markup=kb)
             try:
                 await c.message.delete()
             except Exception:
                 pass
     except Exception as e:
         if "not modified" not in str(e).lower():
-            await safe_edit(c.message, WELCOME, kb)
+            await safe_edit(c.message, wtxt, kb)
     await c.answer()
 
 
@@ -284,8 +303,14 @@ async def cb_access(c: CallbackQuery, user: dict):
 
 # ------------------------------------------------------------------ add flow
 @router.callback_query(F.data == "add")
-async def cb_add(c: CallbackQuery, state: FSMContext):
+async def cb_add(c: CallbackQuery, state: FSMContext, user: dict):
     await state.clear()
+    from . import trial as _tr
+    _st = await _tr.state(ctx.db, user)
+    if _st["kind"] not in _tr.OPEN:
+        text, kb = await _tr.locked_screen(ctx.db, _st)
+        await safe_edit(c.message, text, kb)
+        return await c.answer("🔒 Locked", show_alert=False)
     await safe_edit(c.message, "➕ <b>Add New Target</b>\n\nSelect a platform:", K.platforms())
     await c.answer()
 
@@ -295,6 +320,12 @@ async def cb_platform(c: CallbackQuery):
     p = c.data.split(":")[1]
     await safe_edit(c.message, f"{N.PLATFORM[p][0]} <b>{N.PLATFORM[p][1]}</b>\n\nWhat would you like to monitor?", K.types(p))
     await c.answer()
+
+
+@router.callback_query(F.data.startswith("soon:"))
+async def cb_soon(c: CallbackQuery):
+    name = K.SOON.get(c.data.split(":", 1)[1], ("", "This platform"))[1]
+    await c.answer(f"🚧 {name} monitoring is coming soon!", show_alert=True)
 
 
 @router.callback_query(F.data.startswith("ty:"))
@@ -337,6 +368,10 @@ async def got_value(m: Message, state: FSMContext, user: dict):
         return await m.answer(f"❌ {esc(e)}\n\nPlease try again:", reply_markup=K.cancel_row())
 
     cnt = await ctx.db.scalar("SELECT COUNT(*) FROM targets WHERE owner_id=?", (m.from_user.id,))
+    from . import trial as _tr
+    if not await _tr.can_add(ctx.db, user):
+        await state.clear()
+        return await m.answer("🔒 Add Target is locked. Buy a plan or ask the admin for access.", reply_markup=K.main_menu())
     from . import plans as _pl
     _lim = await _pl.limit_for(ctx.db, m.from_user.id, bool(user["is_admin"]), user["max_targets"])
     if _lim is not None and cnt >= _lim:
@@ -526,6 +561,8 @@ def build(db: DB, engine: Engine) -> tuple[Bot, Dispatcher]:
     dp.include_router(plans_mod.router)
     from . import backup as backup_mod
     dp.include_router(backup_mod.router)
+    from . import trial as trial_mod
+    dp.include_router(trial_mod.router)
     from . import broadcast as broadcast_mod
     dp.include_router(broadcast_mod.router)
     dp.include_router(feed_mod.router)
