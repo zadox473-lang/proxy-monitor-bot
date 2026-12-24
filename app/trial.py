@@ -284,8 +284,8 @@ async def cmd_newuser(m: Message, state: FSMContext):
         png = await asyncio.to_thread(cards.profile_card, m.from_user.full_name, m.from_user.id, "USER", tiles, "ONLINE", None,
                                       username=m.from_user.username, banner=await banner(db, {"kind": "new"}))
         from aiogram.types import BufferedInputFile
-        await m.answer_photo(BufferedInputFile(png, "card.png"), caption=botmod.WELCOME_NEW, reply_markup=kb)
+        await m.answer_photo(BufferedInputFile(png, "card.png"), caption=await botmod.welcome_new(), reply_markup=kb)
     except Exception as e:
         log.warning("preview card failed (%s)", e)
-        await m.answer(botmod.WELCOME_NEW, reply_markup=kb)
+        await m.answer(await botmod.welcome_new(), reply_markup=kb)
     await m.answer("👆 This is what a new user sees. (Preview only: nothing was claimed.)")

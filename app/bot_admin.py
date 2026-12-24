@@ -107,7 +107,8 @@ def _back(to: str = "ad:home") -> object:
 
 
 # ------------------------------------------------------------------ home / dashboard
-def home_kb(maint: bool = False):
+def home_kb(maint: bool = False, owner: bool = False):
+    extra = [[K.B("🧪 Test Alert", "ta:home", "primary")], [K.B("📣 Force Join", "ad:fj", "success")]] if owner else []
     return K.kb([K.B("📊 Dashboard", "ad:dash", "primary"), K.B("📋 All Targets", "ad:wl:0", "primary")],
                 [K.B("⏱ Intervals", "ad:iv"), K.B("⚙️ General", "ad:gen")],
                 [K.B("🔌 Private APIs", "ad:papi", "success"), K.B("🔑 API Keys", "ad:keys", "success")],
@@ -117,6 +118,7 @@ def home_kb(maint: bool = False):
                 [K.B("💎 Premium Emoji", "ad:pm", "primary")],
                 [K.B("💎 Plans & Referral", "ad:pl", "success"), K.B("📦 Backup", "ad:bk", "primary")],
                 [K.B("📢 Broadcast", "ad:bc", "danger"), K.B("🔒 Paywall & Trial", "ad:tw", "primary")],
+                *extra,
                 [K.B("🔴 Maintenance Mode: ON" if maint else "🟢 Maintenance Mode: OFF", "ad:mt", "danger" if maint else "success")],
                 [K.BACK()])
 
@@ -124,13 +126,13 @@ def home_kb(maint: bool = False):
 @router.message(Command("admin"))
 async def cmd_admin(m: Message, state: FSMContext):
     await state.clear()
-    await m.answer("🛠 <b>Admin Panel</b>", reply_markup=home_kb(await _maint()))
+    await m.answer("🛠 <b>Admin Panel</b>", reply_markup=home_kb(await _maint(), m.from_user.id in cfg.ADMIN_IDS))
 
 
 @router.callback_query(F.data == "ad:home")
 async def cb_home(c: CallbackQuery, state: FSMContext):
     await state.clear()
-    await safe_edit(c.message, "🛠 <b>Admin Panel</b>\n\nWhat would you like to configure?", home_kb(await _maint()))
+    await safe_edit(c.message, "🛠 <b>Admin Panel</b>\n\nWhat would you like to configure?", home_kb(await _maint(), c.from_user.id in cfg.ADMIN_IDS))
     await c.answer()
 
 
@@ -305,24 +307,68 @@ async def got_tz(m: Message, state: FSMContext):
 
 
 # ------------------------------------------------------------------ Private APIs (your own, always tried first)
-PAPI = [("instagram", "📸 Instagram"), ("facebook", "📘 Facebook"), ("tiktok", "🎵 TikTok")]
-PAPI_SAMPLE = {"instagram": "instagram", "facebook": "facebook", "tiktok": "tiktok"}
+PAPI = [("instagram", "📸 Instagram"), ("facebook", "📘 Facebook"), ("tiktok", "🎵 TikTok"),
+        ("snapchat", "👻 Snapchat"), ("x", "🐦 X (Twitter)"), ("youtube", "📺 YouTube"),
+        ("github", "🐙 GitHub"), ("pinterest", "📌 Pinterest")]
+PAPI_SAMPLE = {p: p for p, _ in PAPI}
+NEW_SVC = ("snapchat", "x", "youtube", "github", "pinterest")
 
 
-async def _papi_url(p: str) -> str:
-    return await ctx.engine._private_url(p)
+def _pkey(p: str, n: int) -> str:
+    if n == 2:
+        return f"private_api2.{p}"
+    return "private_api_url" if p == "instagram" else f"private_api.{p}"
+
+
+async def _papi_url(p: str, n: int = 1) -> str:
+    if n == 1:
+        return await ctx.engine._private_url(p)
+    return await ctx.db.sget(_pkey(p, 2)) or ""
+
+
+def _shorturl(u: str) -> str:
+    return u.replace("https://", "").replace("http://", "")[:52]
 
 
 async def view_papi():
-    L = ["🔌 <b>Private APIs</b>", "Your own APIs are always tried first (2 attempts).",
-         "SocialCrawl / HasData are used only if both attempts fail.", ""]
-    rows = []
+    L = ["🔌 <b>Private APIs</b>", "",
+         "<b>Check order:</b> API 1 → API 2 → confirmation (<b>Instagram only</b>: HasData / SocialCrawl).",
+         "Every service can have up to 2 APIs. Tap a service to add or change them.", ""]
+    rows, btns = [], []
     for p, label in PAPI:
-        u = await _papi_url(p)
-        L.append(f"✅ {label}: <code>{esc(u[:70])}</code>" if u else f"❌ {label}: not set")
-        rows.append([K.B(f"{'🔄 Change' if u else '➕ Add'} {label}", f"ad:pa:{p}", "success"),
-                     *([K.B("🧪 Test", f"ad:pt:{p}", "primary"), K.B("🗑", f"ad:pd:{p}", "danger")] if u else [])])
+        u1, u2 = await _papi_url(p, 1), await _papi_url(p, 2)
+        n = bool(u1) + bool(u2)
+        tag = ""
+        if p in NEW_SVC:
+            tag = "  🟢 LIVE" if n else "  🔒 coming soon"
+        L.append(f"<b>{label}</b>{tag}")
+        L.append("   API 1: " + (f"✅ <code>{esc(_shorturl(u1))}</code>" if u1 else "— not set"))
+        L.append("   API 2: " + (f"✅ <code>{esc(_shorturl(u2))}</code>" if u2 else "— not set"))
+        if p == "instagram":
+            hd = "✅" if await ctx.db.sget("key_hasdata") else "❌"
+            sc = "✅" if await ctx.db.sget("key_socialcrawl") else "❌"
+            L.append(f"   Confirmation: HasData {hd} · SocialCrawl {sc}")
+        L.append("")
+        btns.append(K.B(f"{label} · {n}/2", f"ad:ps:{p}", "success" if n else None))
+    rows = [btns[i:i + 2] for i in range(0, len(btns), 2)]
     rows.append([K.B("« Admin Panel", "ad:home")])
+    return "\n".join(L), K.kb(*rows)
+
+
+async def view_psvc(p: str):
+    label = dict(PAPI)[p]
+    u1, u2 = await _papi_url(p, 1), await _papi_url(p, 2)
+    L = [f"🔌 <b>{label} · APIs</b>", "",
+         "API 1: " + (f"✅ <code>{esc(u1[:80])}</code>" if u1 else "— not set"),
+         "API 2: " + (f"✅ <code>{esc(u2[:80])}</code>" if u2 else "— not set"), "",
+         "Order: API 1 → API 2" + (" → confirmation (HasData / SocialCrawl)" if p == "instagram" else "") + "."]
+    if p in NEW_SVC:
+        L.append("🟢 Live: users can add this service." if (u1 or u2) else "🔒 Add an API to switch this service on for your users.")
+    rows = []
+    for n, u in ((1, u1), (2, u2)):
+        rows.append([K.B(f"{'🔄 Change' if u else '➕ Add'} API {n}", f"ad:pa:{p}:{n}", "success"),
+                     *([K.B("🧪 Test", f"ad:pt:{p}:{n}", "primary"), K.B("🗑", f"ad:pd:{p}:{n}", "danger")] if u else [])])
+    rows.append([K.B("« Private APIs", "ad:papi")])
     return "\n".join(L), K.kb(*rows)
 
 
@@ -334,45 +380,61 @@ async def cb_papi(c: CallbackQuery, state: FSMContext):
     await c.answer()
 
 
+@router.callback_query(F.data.startswith("ad:ps:"))
+async def cb_psvc(c: CallbackQuery, state: FSMContext):
+    await state.clear()
+    text, kb = await view_psvc(c.data.split(":")[2])
+    await safe_edit(c.message, text, kb)
+    await c.answer()
+
+
 @router.callback_query(F.data.startswith("ad:pa:"))
 async def cb_papi_set(c: CallbackQuery, state: FSMContext):
-    p = c.data.split(":")[2]
+    parts = c.data.split(":")
+    p, n = parts[2], (int(parts[3]) if len(parts) > 3 else 1)
     await state.set_state(A.papi)
-    await state.update_data(p=p)
-    await safe_edit(c.message, f"🔌 <b>{dict(PAPI)[p]} private API</b>\nSend the API URL.\n\n"
-                    "Without <code>?username=</code>, e.g. <code>http://1.2.3.4:5000/api/instagram</code>\n"
-                    "or a template with the handle in it: <code>https://host/api/{username}</code>", _back("ad:papi"))
+    await state.update_data(p=p, n=n)
+    await safe_edit(c.message, f"🔌 <b>{dict(PAPI)[p]} · API {n}</b>\nSend the API URL.\n\n"
+                    "Without <code>?username=</code>, e.g. <code>http://YOUR_SERVER_IP:5000/api/instagram</code>\n"
+                    "or a template with the handle in it: <code>https://host/api/{username}</code>", _back(f"ad:ps:{p}"))
     await c.answer()
 
 
 @router.message(A.papi, F.text)
 async def got_papi(m: Message, state: FSMContext):
-    p = (await state.get_data())["p"]
+    d = await state.get_data()
+    p, n = d["p"], d.get("n", 1)
     url = m.text.strip()
     if not url.startswith(("http://", "https://")):
-        return await m.answer("❌ The URL must start with <code>http://</code> or <code>https://</code>.", reply_markup=_back("ad:papi"))
+        return await m.answer("❌ The URL must start with <code>http://</code> or <code>https://</code>.", reply_markup=_back(f"ad:ps:{p}"))
     if "{username}" not in url:
         url = url.split("?")[0]
-    await ctx.db.sset("private_api_url" if p == "instagram" else f"private_api.{p}", url)
+    await ctx.db.sset(_pkey(p, n), url)
     await state.clear()
     ok, msg = await providers.test_private_api(url, PAPI_SAMPLE[p])
-    text, kb = await view_papi()
-    await m.answer(f"✅ URL saved.\n🧪 Test: {'✅' if ok else '❌'} {esc(msg)}\n\n" + text, reply_markup=kb)
+    text, kb = await view_psvc(p)
+    await m.answer(f"✅ API {n} saved.\n🧪 Test: {'✅' if ok else '❌'} {esc(msg)}\n\n" + text, reply_markup=kb)
 
 
 @router.callback_query(F.data.startswith("ad:pt:"))
 async def cb_papi_test(c: CallbackQuery):
-    p = c.data.split(":")[2]
+    parts = c.data.split(":")
+    p, n = parts[2], (int(parts[3]) if len(parts) > 3 else 1)
     await c.answer("Testing...")
-    ok, msg = await providers.test_private_api(await _papi_url(p), PAPI_SAMPLE[p])
-    await safe_edit(c.message, f"🧪 <b>{dict(PAPI)[p]} API test</b>\n\n{'✅' if ok else '❌'} {esc(msg)}", _back("ad:papi"))
+    ok, msg = await providers.test_private_api(await _papi_url(p, n), PAPI_SAMPLE[p])
+    await safe_edit(c.message, f"🧪 <b>{dict(PAPI)[p]} · API {n} test</b>\n\n{'✅' if ok else '❌'} {esc(msg)}", _back(f"ad:ps:{p}"))
 
 
 @router.callback_query(F.data.startswith("ad:pd:"))
 async def cb_papi_del(c: CallbackQuery):
-    p = c.data.split(":")[2]
-    await ctx.db.sset("private_api_url" if p == "instagram" else f"private_api.{p}", None)
-    text, kb = await view_papi()
+    parts = c.data.split(":")
+    p, n = parts[2], (int(parts[3]) if len(parts) > 3 else 1)
+    if n == 1 and await _papi_url(p, 2):                   # API 2 moves up to become API 1
+        await ctx.db.sset(_pkey(p, 1), await _papi_url(p, 2))
+        await ctx.db.sset(_pkey(p, 2), None)
+    else:
+        await ctx.db.sset(_pkey(p, n), None)
+    text, kb = await view_psvc(p)
     await safe_edit(c.message, text, kb)
     await c.answer("Removed")
 
@@ -433,7 +495,7 @@ async def got_sb_test(m: Message, state: FSMContext):
     link = m.text.strip()
     await state.clear()
     cur = await ctx.db.sget("story_bot") or DEFAULT_STORY_BOT
-    wait = await m.answer("⏳ Sending the link to the bot (up to 45s)...")
+    wait = await m.answer("⏳ Sending the link to the bot (up to 90s)...")
     o = await ctx.engine.userbot.probe_story_via_bot(cur, link)
     icon = {"ok": "✅ Story is live (media received)", "gone": "❌ Not found / unavailable",
             "error": "⚠️ The check could not be completed"}.get(o.kind, o.kind)
@@ -791,7 +853,7 @@ async def cb_maint(c: CallbackQuery, state: FSMContext):
     await ctx.db.sset("maintenance", "1" if on else "0")
     note = ("🔴 Maintenance mode is <b>ON</b>.\nOnly the owner and admins can use the bot." if on
             else "🟢 Maintenance mode is <b>OFF</b>.\nEveryone with access can use the bot again.")
-    await safe_edit(c.message, "🛠 <b>Admin Panel</b>\n\n" + note, home_kb(on))
+    await safe_edit(c.message, "🛠 <b>Admin Panel</b>\n\n" + note, home_kb(on, c.from_user.id in cfg.ADMIN_IDS))
     await c.answer("Maintenance ON" if on else "Maintenance OFF")
 
 

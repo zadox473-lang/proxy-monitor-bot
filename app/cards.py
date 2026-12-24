@@ -22,8 +22,11 @@ PAD = 48
 ACCENT = {"red": (255, 82, 99), "green": (52, 211, 120), "amber": (255, 184, 48),
           "blue": (84, 146, 255), "purple": (176, 98, 255)}
 PLATFORM_COLOR = {"instagram": (232, 62, 140), "facebook": (40, 128, 255),
-                  "tiktok": (37, 244, 238), "telegram": (42, 171, 238)}
-PLATFORM_NAME = {"instagram": "INSTAGRAM", "facebook": "FACEBOOK", "tiktok": "TIKTOK", "telegram": "TELEGRAM"}
+                  "tiktok": (37, 244, 238), "telegram": (42, 171, 238),
+                  "snapchat": (255, 221, 0), "x": (225, 230, 238), "youtube": (255, 56, 56),
+                  "github": (190, 198, 212), "pinterest": (230, 0, 35)}
+PLATFORM_NAME = {"instagram": "INSTAGRAM", "facebook": "FACEBOOK", "tiktok": "TIKTOK", "telegram": "TELEGRAM",
+                 "snapchat": "SNAPCHAT", "x": "X (TWITTER)", "youtube": "YOUTUBE", "github": "GITHUB", "pinterest": "PINTEREST"}
 TYPE_NAME = {"account": "ACCOUNT", "reel": "REEL / POST", "story": "STORY", "channel": "CHANNEL",
              "verify": "VERIFICATION", "bot": "BOT"}
 BG_TOP, BG_BOT = (8, 11, 17), (17, 26, 38)
@@ -212,9 +215,14 @@ def _finish(img, h=H) -> bytes:
     return buf.getvalue()
 
 
+def stamp_test(png: bytes) -> bytes:
+    """Return the card unchanged so a test alert looks identical to a real detection card."""
+    return png
+
+
 def render(*, accent: str, platform: str, tag: str, pill: str, headline: str, sub: str, name: str, handle: str,
            line3: str = "", tiles=(), progress=None, footer_left: str = "", footer_right: str = "",
-           avatar: bytes | None = None, badge: str | None = None, gray: bool = False) -> bytes:
+           avatar: bytes | None = None, badge: str | None = None, gray: bool = False, byline: str = "") -> bytes:
     ac = ACCENT[accent]
     H_ = H                                   # every card shares one size, so editing a message in place never crops
     img = _background(ac, H_)
@@ -245,7 +253,13 @@ def render(*, accent: str, platform: str, tag: str, pill: str, headline: str, su
 
     # headline
     _t(d, (PAD, 318), headline, "ExtraBold", 60, ac, max_w=W - 2 * PAD, min_size=32)
-    _t(d, (PAD, 392), sub, "Regular", 24, MUT, max_w=W - 2 * PAD, min_size=16)
+    sub_w = W - 2 * PAD
+    if byline:                                    # "Removed by <name>" chip, right side of the sub line
+        bw = int(d.textlength(byline, font=_font("SemiBold", 20)) / S) + 44
+        _rr(d, (W - PAD - bw, 371, W - PAD, 413), 21, fill=CHIP, outline=TILE_LINE)
+        _t(d, (W - PAD - bw / 2, 392), byline, "SemiBold", 20, ac, anchor="mm")
+        sub_w = W - 2 * PAD - bw - 20
+    _t(d, (PAD, 392), sub, "Regular", 24, MUT, max_w=sub_w, min_size=16)
 
     if tiles:
         _tiles(d, 430 if progress else 440, tiles, ac, h=94 if progress else 112)
@@ -301,6 +315,21 @@ def _identity(t: dict, snap: dict, meta: dict) -> tuple[str, str, str]:
     return clean(owner, "Post / Reel") or "Post / Reel", t["value"].replace("https://", "")[:60], ""
 
 
+def _byline(event: str, t: dict, extra: dict) -> str:
+    by = (extra.get("_by") or "")[:16]
+    if not by or event == "added":
+        return ""
+    if event == "back_online":
+        lab = "Unbanned by"
+    elif event == "changed":
+        lab = "Watched by"
+    else:
+        st = extra.get("new_status")
+        lab = ("Removed by" if t["ttype"] in ("story", "reel") and st in ("removed_early", "deleted")
+               else "Banned by" if st == "banned" else "Watched by")
+    return f"{lab} {by}"
+
+
 def card_for_event(t: dict, event: str, o, extra: dict | None = None, avatar: bytes | None = None,
                    interval_min: int | None = None) -> bytes:
     extra = extra or {}
@@ -313,16 +342,18 @@ def card_for_event(t: dict, event: str, o, extra: dict | None = None, avatar: by
     name, handle, line3 = _identity(t, snap, meta)
     p, ty = t["platform"], t["ttype"]
     tag = f"{PLATFORM_NAME.get(p, p.upper())}  ·  {TYPE_NAME.get(ty, ty.upper())}"
-    src = {"private_api": "Private API", "socialcrawl": "SocialCrawl", "hasdata": "HasData", "userbot": "Userbot",
-           "storybot": "Story Bot", "timer": "Timer"}.get(((o.source if o else "") or "").split(" ")[0], "API")
+    src = {"private_api": "Private API", "private_api2": "Private API 2", "socialcrawl": "SocialCrawl", "hasdata": "HasData", "userbot": "Userbot",
+           "storybot": "Story Bot", "timer": "Timer", "test": "Test"}.get(((o.source if o else "") or "").split(" ")[0], "API")
     fol, fing, posts = snap.get("followers", t.get("followers")), snap.get("following", t.get("following")), snap.get("posts", t.get("posts"))
     det = t.get("status_changed_at") or time.time()
     tf = _dur(det - t["added_at"])
     foot = f"Added {_dt(t['added_at'])}"
-    kw = dict(platform=p, tag=tag, name=name, handle=handle, line3=line3, avatar=avatar)
+    hide = bool(extra.get("_hide"))                    # normal users never see the source / interval
+    srcs = "" if hide else f"  ·  {src}"
+    kw = dict(platform=p, tag=tag, name=name, handle=handle, line3=line3, avatar=avatar, byline=_byline(event, t, extra))
 
     if event == "added":
-        tiles = [("Check every", f"{interval_min or '—'} min", True)]
+        tiles = [] if hide else [("Check every", f"{interval_min or '—'} min", True)]
         if ty == "verify":
             vv = snap.get("verified")
             tiles += [("Blue tick", "VERIFIED" if vv else ("NOT VERIFIED" if vv is False else "—"), False),
@@ -337,7 +368,8 @@ def card_for_event(t: dict, event: str, o, extra: dict | None = None, avatar: by
             left = max(0, meta.get("expires_at", 0) - time.time())
             tiles += [("Time left", _dur(left), False), ("Posted", _dt(meta.get("posted_at")).split(" • ")[-1][:8], False)]
         return render(accent="blue", pill="WATCHING", headline="ADDED TO WATCHLIST",
-                      sub=f"Details by {src}  ·  you will be alerted on any change", tiles=tiles, badge="plus",
+                      sub=("You will be alerted on any change" if hide else f"Details by {src}  ·  you will be alerted on any change"),
+                      tiles=tiles, badge="plus",
                       footer_left=foot, **kw, **_story_prog(t, meta, ty))
 
     if event == "back_online":
@@ -345,7 +377,7 @@ def card_for_event(t: dict, event: str, o, extra: dict | None = None, avatar: by
         if ty == "account":
             tiles += [("Followers", _num(fol), False), ("Following", _num(fing), False), ("Posts", _num(posts), False)]
         return render(accent="green", pill="RESTORED", headline="BACK ONLINE", sub="Account / content is live again",
-                      tiles=tiles, badge="check", footer_left=f"Back at {_dt(time.time())}  ·  {src}", **kw)
+                      tiles=tiles, badge="check", footer_left=f"Back at {_dt(time.time())}{srcs}", **kw)
 
     if event == "changed" and ty == "verify":
         gained = any("GAINED" in c for c in extra.get("changes", []))
@@ -355,7 +387,7 @@ def card_for_event(t: dict, event: str, o, extra: dict | None = None, avatar: by
                       tiles=[("Watching for", _dur(time.time() - t["added_at"]), True),
                              ("Blue tick", "VERIFIED" if gained else "REMOVED", False),
                              ("Followers", _num(fol), False), ("Posts", _num(posts), False)],
-                      badge="check" if gained else "x", footer_left=f"{foot}  →  {_dt(time.time())}  ·  {src}", **kw)
+                      badge="check" if gained else "x", footer_left=f"{foot}  →  {_dt(time.time())}{srcs}", **kw)
 
     if event == "changed":
         return render(accent="purple", pill="CHANGE", headline="PROFILE CHANGED",
@@ -365,7 +397,7 @@ def card_for_event(t: dict, event: str, o, extra: dict | None = None, avatar: by
 
     # event == "down"
     st = extra.get("new_status", t["status"])
-    detected = f"Detected {_dt(det)}  ·  {src}" + (f"  ·  {extra['fails']} fails" if extra.get("fails") else "")
+    detected = f"Detected {_dt(det)}{srcs}" + (f"  ·  {extra['fails']} fails" if extra.get("fails") and not hide else "")
     tiles, prog = [("Time frame", tf, True)], {}
     if ty == "story":
         live = det - meta.get("posted_at", t["added_at"])

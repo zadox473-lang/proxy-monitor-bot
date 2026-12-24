@@ -283,7 +283,7 @@ async def hasdata_ig(key: str, handle: str) -> Outcome:
             prof = normalize_profile(r.data)
             if prof.get("username") or prof.get("followers") is not None:
                 return Outcome("ok", "hasdata", prof)
-            return Outcome("error", "hasdata", detail="200 ok but no profile fields (inconclusive)")
+            return Outcome("gone", "hasdata", detail="HasData: request ok but the profile is empty (account not found)")
         return Outcome("error", "hasdata", detail=f"requestMetadata status={meta.get('status')}")
     if r.status == 404:
         return Outcome("gone", "hasdata", detail="HTTP 404")

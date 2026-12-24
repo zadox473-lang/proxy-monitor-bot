@@ -23,6 +23,10 @@ log = logging.getLogger("main")
 
 
 async def amain() -> None:
+    # DB calls and card rendering share asyncio's default thread pool (only ~6 threads on a small VPS):
+    # under load, button presses waited in that queue. A bigger pool removes the wait.
+    from concurrent.futures import ThreadPoolExecutor
+    asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=32, thread_name_prefix="sm"))
     db = DB(cfg.DB_PATH)
     util.set_tz(await db.sget("timezone", cfg.TIMEZONE))
     proxies = ProxyPool(db)
@@ -39,6 +43,8 @@ async def amain() -> None:
     await plans_setup(db, dp)
     from app import trial as trial_mod
     await trial_mod.setup(db)
+    from app import testalert as ta_mod
+    await ta_mod.setup(db)
 
     sched = Scheduler(db, engine, proxies)
     tasks = [
@@ -46,6 +52,7 @@ async def amain() -> None:
         asyncio.create_task(dp.start_polling(bot, handle_signals=False), name="bot"),
         asyncio.create_task(ctx.feed.run(), name="feed"),
         asyncio.create_task(trial_mod.run(bot, db), name="trial"),
+        asyncio.create_task(ta_mod.run(bot, db), name="testalert"),
     ]
     if cfg.PANEL_ENABLED:       # optional web panel (off by default; admin panel is inside the bot: /admin)
         import uvicorn

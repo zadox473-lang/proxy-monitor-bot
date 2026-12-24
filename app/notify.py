@@ -10,13 +10,28 @@ from .util import esc, fmt_dt, fmt_duration, fmt_num
 PLATFORM = {
     "instagram": ("📸", "Instagram"), "facebook": ("📘", "Facebook"),
     "tiktok": ("🎵", "TikTok"), "telegram": ("✈️", "Telegram"),
+    "snapchat": ("👻", "Snapchat"), "x": ("🐦", "X (Twitter)"), "youtube": ("📺", "YouTube"),
+    "github": ("🐙", "GitHub"), "pinterest": ("📌", "Pinterest"),
 }
 TYPE_LABEL = {"account": "Account", "reel": "Reel", "story": "Story", "channel": "Channel",
               "verify": "Verification", "bot": "Bot"}
-SOURCE_LABEL = {"private_api": "Proxy Api", "socialcrawl": "SocialCrawl", "hasdata": "HasData",
-                "userbot": "Userbot", "timer": "Timer", "storybot": "Story Bot"}
+SOURCE_LABEL = {"private_api": "Proxy Api", "private_api2": "Proxy Api 2", "socialcrawl": "SocialCrawl", "hasdata": "HasData",
+                "userbot": "Userbot", "timer": "Timer", "storybot": "Story Bot", "test": "Test"}
 STATUS_EMOJI = {"active": "🟢", "banned": "🔴", "private": "🔒", "inaccessible": "⛔", "restricted": "⚠️",
                 "deleted": "🗑", "removed_early": "🗑", "expired": "⌛"}
+
+
+def _q(lines) -> str:
+    """Lines -> one block quote (empty -> nothing)."""
+    lines = [x for x in lines if x is not None]
+    return "<blockquote>" + "\n".join(lines) + "</blockquote>" if lines else ""
+
+
+def _join(*blocks) -> str:
+    return "\n".join(b for b in blocks if b)
+
+
+_WATCHING = ("banned", "private", "inaccessible", "restricted")     # still watched -> "back online" alert possible
 
 
 def _src(o: Outcome | None) -> str:
@@ -105,47 +120,65 @@ def _story_lines(t: dict) -> list[str]:
             f"<b>Story ID     :</b> <code>{esc(m.get('story_id'))}</code>"]
 
 
-def build_story_added(t: dict, interval_min: int, prof: Outcome | None) -> str:
+def by_label(event: str, t: dict, extra: dict | None) -> str:
+    extra = extra or {}
+    if event == "back_online":
+        return "Unbanned by"
+    if event == "changed":
+        return "Watched by"
+    st = extra.get("new_status")
+    if t["ttype"] in ("story", "reel") and st in ("removed_early", "deleted"):
+        return "Removed by"
+    return "Banned by" if st == "banned" else "Watched by"
+
+
+def _by_block(event: str, t: dict, extra: dict | None) -> str:
+    by = (extra or {}).get("_by")
+    return _q([f"👤 <b>{by_label(event, t, extra)}:</b> {esc(by)}"]) if by else ""
+
+
+def build_story_added(t: dict, interval_min: int, prof: Outcome | None, hide: bool = False) -> str:
     fetched = _STORY_SRC.get((prof.source if prof else ""), None) if prof and prof.kind == "ok" else None
-    L = ["✅ <b>Successfully Added to Watchlist</b>", "", "📖 <b>Story Details</b>"] + _story_lines(t)
+    top = ["✅ <b>Successfully Added to Watchlist</b>", "", "📖 <b>Story Details</b>"] + _story_lines(t)
     if prof and prof.kind == "ok" and prof.data.get("full_name"):
-        L.append(f"<b>Full Name    :</b> {esc(prof.data['full_name'])}")
+        top.append(f"<b>Full Name    :</b> {esc(prof.data['full_name'])}")
     left = story_left(t)
-    L += ["", f"<b>Added At      :</b> {fmt_dt(t['added_at'])}",
-          f"<b>Check Interval:</b> Every {interval_min} minute{'s' if interval_min != 1 else ''}"]
+    tf = [f"<b>Added At      :</b> {fmt_dt(t['added_at'])}"]
+    if not hide:
+        tf.append(f"<b>Check Interval:</b> Every {interval_min} minute{'s' if interval_min != 1 else ''}")
     if left:
-        L.append(f"<b>⏳ Time left   :</b> {left}")
-    L += ["", f"<i>Username fetched by: {fetched or 'N/A (profile APIs did not respond)'}</i>"]
-    return "\n".join(L)
+        tf.append(f"<b>⏳ Time left   :</b> {left}")
+    tail = "" if hide else f"<i>Username fetched by: {fetched or 'N/A (profile APIs did not respond)'}</i>"
+    return _join(_q(top), _q(tf), tail)
 
 
 def build_story_removed(t: dict, o: Outcome | None, extra: dict) -> str:
+    hide = bool(extra.get("_hide"))
     m, det = _meta(t), (t["status_changed_at"] or time.time())
     src = {"storybot": "Story Bot", "socialcrawl": "SocialCrawl"}.get((o.source if o else ""), _src(o))
-    L = ["🗑️ <b>Instagram Story Removed</b>", ""] + _story_lines(t)
-    L += ["", "<b>Status       :</b> ❌ Story Deleted / Removed Early",
-          f"<b>Detected After:</b> {extra.get('fails') or 2} consecutive fails", "",
-          f"⏱ <b>Time Frame :</b> {fmt_duration(det - t['added_at'])}",
-          f"<b>Added to Watch:</b> {fmt_dt(t['added_at'])}",
-          f"<b>Deleted At    :</b> {fmt_dt(det)}", "",
-          f"<b>Remaining was:</b> {fmt_duration(m.get('expires_at', det) - det)} left (out of 24h)", "",
-          f"<b>Source:</b> By {src} (Confirmed)"]
-    return "\n".join(L)
+    top = ["🗑️ <b>Instagram Story Removed</b>", ""] + _story_lines(t)
+    mid = ["<b>Status       :</b> ❌ Story Deleted / Removed Early"]
+    if not hide:
+        mid.append("<b>Detected After:</b> " + ("1st check (story bot: media not found)" if (extra.get("fails") or 2) <= 1
+                                                else f"{extra.get('fails')} consecutive fails"))
+    mid += ["", f"⏱ <b>Time Frame :</b> {fmt_duration(det - t['added_at'])}",
+            f"<b>Added to Watch:</b> {fmt_dt(t['added_at'])}",
+            f"<b>Deleted At    :</b> {fmt_dt(det)}", "",
+            f"<b>Remaining was:</b> {fmt_duration(m.get('expires_at', det) - det)} left (out of 24h)"]
+    return _join(_q(top), _q(mid), _by_block("down", t, extra), "" if hide else f"<b>Source:</b> By {src} (Confirmed)")
 
 
-def build_added(t: dict, o: Outcome | None, interval_min: int, prof: Outcome | None = None) -> str:
+def build_added(t: dict, o: Outcome | None, interval_min: int, prof: Outcome | None = None, hide: bool = False) -> str:
     if t["ttype"] == "story":
-        return build_story_added(t, interval_min, prof)
-    L = ["🚨 <b>Account Details:</b>" if t["ttype"] == "account" else f"🚨 <b>{TYPE_LABEL.get(t['ttype'], '')} Details:</b>",
-         f"<b>SocialMedia:</b> {_head(t)}", ""]
-    L += _details(t, o.data if o else None)
+        return build_story_added(t, interval_min, prof, hide)
+    head = "🚨 <b>Account Details:</b>" if t["ttype"] == "account" else f"🚨 <b>{TYPE_LABEL.get(t['ttype'], '')} Details:</b>"
+    det = _details(t, o.data if o else None)
     left = story_left(t)
     if left:
-        L.append(f"<b>⏳ Time left:</b> {left}")
-    L += ["", "Added to Watchlist ✅",
-          f"<i>Details By {_src(o)}</i>",
-          f"<i>Check interval: every {interval_min} min • Added: {fmt_dt(t['added_at'])}</i>"]
-    return "\n".join(L)
+        det.append(f"<b>⏳ Time left:</b> {left}")
+    tail = ([f"<i>Added: {fmt_dt(t['added_at'])}</i>"] if hide else
+            [f"<i>Details By {_src(o)}</i>", f"<i>Check interval: every {interval_min} min • Added: {fmt_dt(t['added_at'])}</i>"])
+    return _join(_q([head, f"<b>SocialMedia:</b> {_head(t)}"]), _q(det), "", "Added to Watchlist ✅", *tail)
 
 
 _DOWN_TITLE = {
@@ -167,48 +200,50 @@ _DOWN_TITLE = {
 
 def build_down(t: dict, o: Outcome | None, extra: dict) -> str:
     status = extra["new_status"]
+    hide = bool(extra.get("_hide"))
     if t["ttype"] == "story" and status == "removed_early":
         return build_story_removed(t, o, extra)
     title, sub = _DOWN_TITLE.get((t["ttype"], status), (f"🚨 {status.upper()}", ""))
     det = t["status_changed_at"] or time.time()
-    L = [f"<b>{title}</b>", f"{_head(t)}", ""]
-    if sub:
-        L += [f"<i>{sub}</i>", ""]
-    L += _details(t)
-    L += ["", f"⏱ <b>Time Frame:</b> {fmt_duration(det - t['added_at'])}",
+    top = [f"<b>{title}</b>", f"{_head(t)}"] + ([f"<i>{sub}</i>"] if sub else [])
+    tf = [f"⏱ <b>Time Frame:</b> {fmt_duration(det - t['added_at'])}",
           f"👁 <b>Added to Watchlist:</b> {fmt_dt(t['added_at'])}",
           f"🚨 <b>Detected At:</b> {fmt_dt(det)}"]
     meta = _meta(t)
     if t["ttype"] == "story":
         live = det - meta.get("posted_at", t["added_at"])
         if status == "removed_early":
-            L.append(f"📖 <b>Story was live for:</b> {fmt_duration(live)}")
-            L.append(f"⏳ <b>Time that was still left:</b> {fmt_duration(meta.get('expires_at', det) - det)}")
-    if extra.get("fails"):
-        L.append(f"🔁 <b>Confirmed after:</b> {extra['fails']} consecutive fails")
-    L.append(f"🔎 <b>Source:</b> {_src(o)}" + (f" — <i>{esc(o.detail)}</i>" if o and o.detail else ""))
-    return "\n".join(L)
+            tf.append(f"📖 <b>Story was live for:</b> {fmt_duration(live)}")
+            tf.append(f"⏳ <b>Time that was still left:</b> {fmt_duration(meta.get('expires_at', det) - det)}")
+    if not hide:
+        if extra.get("fails"):
+            tf.append(f"🔁 <b>Confirmed after:</b> {extra['fails']} consecutive fails")
+        tf.append(f"🔎 <b>Source:</b> {_src(o)}" + (f" — <i>{esc(o.detail)}</i>" if o and o.detail else ""))
+    watch = ("<i>👁 Monitoring continues. You will be alerted the moment it is restored.</i>"
+             if status in _WATCHING and t["ttype"] not in ("story", "reel") else "")
+    return _join(_q(top), _q(_details(t)), _q(tf), _by_block("down", t, extra), watch)
 
 
 def build_back_online(t: dict, o: Outcome | None, extra: dict) -> str:
-    L = ["<b>✅ BACK ONLINE</b>", _head(t), ""]
-    L += _details(t, o.data if o else None)
-    L += ["", f"⏱ <b>Was down for:</b> {fmt_duration(extra.get('downtime'))}",
-          f"↩️ <b>Previous state:</b> {esc(extra.get('was'))}",
-          f"🔎 <b>Source:</b> {_src(o)}"]
-    return "\n".join(L)
+    tf = [f"⏱ <b>Was down for:</b> {fmt_duration(extra.get('downtime'))}",
+          f"↩️ <b>Previous state:</b> {esc(extra.get('was'))}"]
+    if not extra.get("_hide"):
+        tf.append(f"🔎 <b>Source:</b> {_src(o)}")
+    return _join(_q(["<b>✅ BACK ONLINE</b>", _head(t)]), _q(_details(t, o.data if o else None)), _q(tf),
+                 _by_block("back_online", t, extra))
 
 
 def build_changed(t: dict, o: Outcome | None, extra: dict) -> str:
     if t["ttype"] == "verify":
         gained = any("GAINED" in c for c in extra["changes"])
-        L = [f"<b>{'🔵 BLUE TICK GAINED' if gained else '⚪ BLUE TICK REMOVED'}</b>", _head(t), ""] + extra["changes"] + [""]
-        L += _details(t, o.data if o else None)
-        L += ["", f"⏱ <b>Watching since:</b> {fmt_duration(time.time() - t['added_at'])}",
-              f"🚨 <b>Detected At:</b> {fmt_dt(time.time())}", f"🔎 <b>Source:</b> {_src(o)}"]
-        return "\n".join(L)
-    L = ["<b>🔔 PROFILE CHANGE</b>", _head(t), ""] + extra["changes"] + [""] + _details(t, o.data if o else None)
-    return "\n".join(L)
+        tf = [f"⏱ <b>Watching since:</b> {fmt_duration(time.time() - t['added_at'])}",
+              f"🚨 <b>Detected At:</b> {fmt_dt(time.time())}"]
+        if not extra.get("_hide"):
+            tf.append(f"🔎 <b>Source:</b> {_src(o)}")
+        return _join(_q([f"<b>{'🔵 BLUE TICK GAINED' if gained else '⚪ BLUE TICK REMOVED'}</b>", _head(t)]),
+                     _q(extra["changes"]), _q(_details(t, o.data if o else None)), _q(tf), _by_block("changed", t, extra))
+    return _join(_q(["<b>🔔 PROFILE CHANGE</b>", _head(t)]), _q(extra["changes"]), _q(_details(t, o.data if o else None)),
+                 _by_block("changed", t, extra))
 
 
 def build_event(t: dict, event: str, o: Outcome | None, extra: dict) -> str:
@@ -254,7 +289,7 @@ def _short(t: dict) -> str:
     return t["norm"][-24:] if t["platform"] != "instagram" else t["norm"]
 
 
-def build_history(rows: list[dict]) -> str:
+def build_history(rows: list[dict], hide: bool = False) -> str:
     if not rows:
         return "📜 History is empty."
     ic = {"ok": "✅", "gone": "❌", "suspect": "❓", "private": "🔒", "error": "⚠️", "expired": "⌛",
@@ -262,5 +297,5 @@ def build_history(rows: list[dict]) -> str:
     L = ["📜 <b>Last checks</b>", ""]
     for r in rows:
         L.append(f"{ic.get(r['kind'], '•')} {fmt_dt(r['ts'])} — {esc(r['kind'])}"
-                 + (f" <i>({esc(r['detail'])[:60]})</i>" if r["detail"] else ""))
+                 + (f" <i>({esc(r['detail'])[:60]})</i>" if r["detail"] and not hide else ""))
     return "\n".join(L)

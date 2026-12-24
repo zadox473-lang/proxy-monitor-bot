@@ -37,7 +37,7 @@ async def cmd_storybot(m: Message, command: CommandObject, user: dict):
         cur = cur or "instagram_load_bot"
         if len(args) < 2:
             return await m.answer("Example: <code>/storybot test https://www.instagram.com/stories/user/123/</code>")
-        wait = await m.answer("⏳ Sending the link to the bot (up to 45s)...")
+        wait = await m.answer("⏳ Sending the link to the bot (up to 90s)...")
         o = await ctx.engine.userbot.probe_story_via_bot(cur, args[1].strip())
         icon = {"ok": "✅ Story found (media received)", "gone": "❌ Not found / unavailable", "error": "⚠️ Check could not be completed"}.get(o.kind, o.kind)
         return await wait.edit_text(f"{icon}\n<i>{esc(o.detail)}</i>")

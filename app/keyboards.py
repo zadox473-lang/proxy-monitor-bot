@@ -45,12 +45,16 @@ SOON = {"snapchat": ("👻", "Snapchat"), "x": ("🐦", "X (Twitter)"), "youtube
         "github": ("🐙", "GitHub"), "pinterest": ("📌", "Pinterest")}
 
 
-def platforms() -> InlineKeyboardMarkup:
+def platforms(active=()) -> InlineKeyboardMarkup:
+    """`active` = new services that already have an API: they get a coloured, working button instead of 'coming soon'."""
+    def svc(p):
+        ic, name = SOON[p]
+        return B(f"{ic} {name}", f"pf:{p}", "primary") if p in active else B(f"{ic} {name}", f"soon:{p}")
     return kb([B("📸 Instagram", "pf:instagram", "primary"), B("📘 Facebook", "pf:facebook", "primary")],
               [B("🎵 TikTok", "pf:tiktok", "primary"), B("✈️ Telegram", "pf:telegram", "primary")],
-              [B("👻 Snapchat", "soon:snapchat"), B("🐦 X (Twitter)", "soon:x")],
-              [B("📺 YouTube", "soon:youtube"), B("🐙 GitHub", "soon:github")],
-              [B("📌 Pinterest", "soon:pinterest")],
+              [svc("snapchat"), svc("x")],
+              [svc("youtube"), svc("github")],
+              [svc("pinterest")],
               [BACK()])
 
 
@@ -80,9 +84,34 @@ def add_anyway() -> InlineKeyboardMarkup:
 def target_actions(t: dict) -> InlineKeyboardMarkup:
     tid = t["id"]
     pause = B("▶️ Resume", f"pa:{tid}", "success") if t["paused"] else B("⏸ Pause", f"pa:{tid}")
-    return kb([B("🔄 Recheck Now", f"rc:{tid}", "primary"), B("📜 History", f"hi:{tid}")],
-              [pause, B("🗑 Remove", f"rm:{tid}", "danger")],
-              [B("« Watchlist", "wl:0"), B("🏠 Menu", "m:main")])
+    rows = [[B("🔄 Recheck Now", f"rc:{tid}", "primary"), B("📜 History", f"hi:{tid}")],
+            [pause, B("🗑 Remove", f"rm:{tid}", "danger")]]
+    ub = unban_btn(t, "t")
+    if ub:
+        rows.append([ub])
+    rows.append([B("« Watchlist", "wl:0"), B("🏠 Menu", "m:main")])
+    return kb(*rows)
+
+
+def unban_btn(t: dict, where: str):
+    """Toggle for the 'back online / unbanned' alert. Only for targets that are down but still watched."""
+    import json
+    if t.get("status") not in ("banned", "private", "inaccessible", "restricted") or t.get("ttype") in ("story", "reel"):
+        return None
+    try:
+        off = bool(json.loads(t.get("meta") or "{}").get("no_unban"))
+    except Exception:
+        off = False
+    return (B("🔕 Unban Alert: OFF", f"ua:{t['id']}:{where}", "danger") if off
+            else B("🔔 Unban Alert: ON", f"ua:{t['id']}:{where}", "success"))
+
+
+def down_actions(t: dict) -> InlineKeyboardMarkup:
+    rows = [[B("📋 Open", f"t:{t['id']}", "primary")]]
+    ub = unban_btn(t, "d")
+    if ub:
+        rows.append([ub])
+    return kb(*rows)
 
 
 def confirm_remove(tid: int) -> InlineKeyboardMarkup:

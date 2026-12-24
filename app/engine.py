@@ -25,6 +25,18 @@ DEFAULT_IV = {
     ("facebook", "account"): 15, ("facebook", "reel"): 30,
     ("tiktok", "account"): 10, ("tiktok", "reel"): 30,
     ("telegram", "channel"): 10, ("telegram", "bot"): 15,
+    ("snapchat", "account"): 10, ("x", "account"): 10, ("youtube", "account"): 15,
+    ("github", "account"): 15, ("pinterest", "account"): 15,
+}
+# services that become usable as soon as the admin adds an API for them (Admin Panel -> Private APIs)
+NEW_SERVICES = ("snapchat", "x", "youtube", "github", "pinterest")
+SERVICE_NAME = {"snapchat": "Snapchat", "x": "X (Twitter)", "youtube": "YouTube", "github": "GitHub", "pinterest": "Pinterest"}
+_SVC = {   # url regex (captures the handle), handle regex, example
+    "snapchat": (r"snapchat\.com/(?:add/|@)?([A-Za-z0-9._-]+)", r"[A-Za-z][A-Za-z0-9._-]{2,14}", "username"),
+    "x": (r"(?:x|twitter)\.com/@?([A-Za-z0-9_]+)", r"[A-Za-z0-9_]{1,15}", "@username"),
+    "youtube": (r"youtube\.com/@([A-Za-z0-9._-]+)", r"[A-Za-z0-9._-]{3,30}", "@handle"),
+    "github": (r"github\.com/([A-Za-z0-9-]+)", r"[A-Za-z0-9][A-Za-z0-9-]{0,38}", "username"),
+    "pinterest": (r"pinterest\.[a-z.]+/([A-Za-z0-9_]+)", r"[A-Za-z0-9_]{3,30}", "username"),
 }
 SUPPORTED = set(DEFAULT_IV)
 # shown in bot but not possible with current APIs (no endpoint exists in docs)
@@ -49,6 +61,15 @@ def story_posted_at(story_id: str) -> float | None:
         return None
     now = time.time()
     return ts if now - STORY_LIFETIME - 7200 <= ts <= now + 600 else None
+
+
+def _normalize_service(p: str, raw: str) -> dict:
+    url_rx, name_rx, ex = _SVC[p]
+    m = re.search(url_rx, raw, re.I)
+    u = (m.group(1) if m else raw).lstrip("@").strip("/ ")
+    if not re.fullmatch(name_rx, u):
+        raise ValueError(f"Invalid {SERVICE_NAME[p]} {ex}.")
+    return {"norm": u.lower(), "value": u, "display": f"@{u}", "meta": {}}
 
 
 def normalize_target(platform: str, ttype: str, raw: str) -> dict:
@@ -139,6 +160,9 @@ def normalize_target(platform: str, ttype: str, raw: str) -> dict:
             raise ValueError("Invalid bot username (it must end with 'bot'). Example: @example_bot")
         return {"norm": u.lower(), "value": u, "display": f"@{u}", "meta": {}}
 
+    if platform in NEW_SERVICES and ttype == "account":
+        return _normalize_service(platform, raw)
+
     raise ValueError("Unsupported")
 
 
@@ -173,8 +197,44 @@ class Engine:
     async def _private_ig(self, username: str) -> Outcome:
         return await self._private("instagram", username)
 
+    async def _private_urls(self, platform: str) -> list[str]:
+        """Your own APIs of a service in check order: API 1, then API 2."""
+        urls = [await self._private_url(platform), await self.db.sget(f"private_api2.{platform}") or ""]
+        return [u for u in urls if u]
+
+    async def active_services(self) -> set[str]:
+        """New services that have at least one API (they stop being 'coming soon')."""
+        return {p for p in NEW_SERVICES if await self._private_urls(p)}
+
+    async def _attempts(self, platform: str) -> int:
+        return 1 if len(await self._private_urls(platform)) > 1 else 2      # one API: 2 tries; two APIs: API 1 then API 2
+
+    async def _own_api(self, platform: str, norm: str) -> Outcome:
+        n = await self._attempts(platform)
+        o = Outcome("error", "private_api", detail="no API answered")
+        for i in range(n):
+            o = await self._private(platform, norm)
+            if o.kind == "ok":
+                return o
+            if i == 0 and n > 1:
+                await asyncio.sleep(1.5)
+        return o
+
     async def _private(self, platform: str, username: str) -> Outcome:
-        url = await self._private_url(platform)
+        """API 1, then API 2. First 'ok' wins; otherwise the most informative failure (suspect beats error)."""
+        urls = await self._private_urls(platform) or [""]
+        best: Outcome | None = None
+        for i, url in enumerate(urls):
+            o = await self._private_call(url, username)
+            if i > 0 and o.source == "private_api":
+                o.source = "private_api2"
+            if o.kind == "ok":
+                return o
+            if best is None or (o.kind == "suspect" and best.kind != "suspect"):
+                best = o
+        return best
+
+    async def _private_call(self, url: str, username: str) -> Outcome:
         if await self.db.sget("private_api_use_proxy", "0") != "1":
             return await providers.private_ig(url, username, None)
         tried: list[str] = []
@@ -218,16 +278,13 @@ class Engine:
             story_bot = (await self.db.sget("story_bot")) or "instagram_load_bot"
             return await self.userbot.probe_story_via_bot(story_bot, t["value"])
         if (p, ty) in (("tiktok", "account"), ("facebook", "account")):
-            purl = await self._private_url(p)
-            o = None
-            if purl:                                              # your own API first, 2 attempts
-                for i in range(2):
-                    o = await self._private(p, t["norm"])
-                    if o.kind == "ok":
-                        return o
-                    if i == 0:
-                        await asyncio.sleep(1.5)
-            return await providers.sc_profile(sc, p, t["value"]) if sc else (o or no_key)
+            if await self._private_urls(p):                       # your own API 1, then API 2 (no paid fallback)
+                return await self._own_api(p, t["norm"])
+            return await providers.sc_profile(sc, p, t["value"]) if sc else no_key     # no own API set -> SocialCrawl is the source
+        if p in NEW_SERVICES and ty == "account":
+            if not await self._private_urls(p):
+                return Outcome("error", "private_api", detail=f"No API set for {SERVICE_NAME[p]} (Admin Panel → Private APIs)")
+            return await self._own_api(p, t["norm"])
         if (p, ty) in (("tiktok", "reel"), ("facebook", "reel")):
             return await providers.sc_content(sc, p, t["value"]) if sc else no_key
         if (p, ty) == ("telegram", "channel"):
@@ -239,6 +296,8 @@ class Engine:
     async def confirm(self, t: dict) -> Outcome | None:
         """Third-party confirmation (accounts). None => no provider configured."""
         p = t.get("platform", "instagram")
+        if p != "instagram":
+            return None                     # HasData / SocialCrawl confirmation is for Instagram only
         handle = t["norm"] if p == "instagram" else t["value"]
         sc = await self.db.sget("key_socialcrawl")
         hd = await self.db.sget("key_hasdata") if p == "instagram" else None
@@ -260,12 +319,13 @@ class Engine:
     async def fetch_profile(self, username: str) -> Outcome:
         """Profile details. ALWAYS your private API first (2 attempts); paid APIs only if both fail."""
         o = Outcome("error", "none", detail="no provider answered")
-        for attempt in range(2):
+        n_try = await self._attempts("instagram")                 # one API: 2 tries; two APIs: API 1 then API 2
+        for attempt in range(n_try):
             o = await self._private_ig(username)
             log.info("fetch_profile @%s private attempt %d -> %s %s", username, attempt + 1, o.kind, (o.detail or "")[:120])
             if o.kind == "ok":
                 return o
-            if attempt == 0:
+            if attempt == 0 and n_try > 1:
                 await asyncio.sleep(1.5)
         sc = await self.db.sget("key_socialcrawl")
         if sc:
@@ -323,6 +383,8 @@ class Engine:
                         (t["id"], int(now), o.kind, t["status"], o.source, (o.detail or "")[:300]))
 
         need = await self._need("consecutive_fails")
+        if t["ttype"] == "story" and o.source == "storybot" and o.kind == "gone":
+            need = 1                                # the story bot said "not available" -> alert at once, no second check
         prev, fails, errs = t["status"], t["fails"], t["err_count"]
         upd: dict = {"last_check_at": int(now)}
         event: tuple[str, Outcome, dict] | None = None

@@ -199,7 +199,7 @@ class Userbot:
     # ------------------------------------------------------------ story check through a Telegram downloader bot
     NOT_FOUND_WORDS = ("not found", "unavailable", "no media", "could not", "couldn't", "invalid", "private")
 
-    async def probe_story_via_bot(self, bot_username: str, url: str, wait: int = 45) -> Outcome:
+    async def probe_story_via_bot(self, bot_username: str, url: str, wait: int = 90) -> Outcome:
         """Send the story link to a downloader bot with the userbot.
         media (video/photo/file) came back -> alive ("ok");  'Media not found or unavailable' -> "gone";
         bot silent / any error -> "error" (never counted as removal)."""
