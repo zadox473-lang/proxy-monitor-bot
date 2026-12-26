@@ -45,6 +45,10 @@ async def amain() -> None:
     await trial_mod.setup(db)
     from app import testalert as ta_mod
     await ta_mod.setup(db)
+    from app import audit as audit_mod
+    await audit_mod.setup(db)
+    from app import usercustom as usercustom_mod
+    await usercustom_mod.setup(db)
 
     sched = Scheduler(db, engine, proxies)
     tasks = [

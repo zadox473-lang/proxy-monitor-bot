@@ -5,7 +5,7 @@ import json
 import time
 
 from .providers import Outcome
-from .util import esc, fmt_dt, fmt_duration, fmt_num
+from .util import esc, fmt_dt, fmt_duration, fmt_hms_long, fmt_num
 
 PLATFORM = {
     "instagram": ("📸", "Instagram"), "facebook": ("📘", "Facebook"),
@@ -16,7 +16,7 @@ PLATFORM = {
 TYPE_LABEL = {"account": "Account", "reel": "Reel", "story": "Story", "channel": "Channel",
               "verify": "Verification", "bot": "Bot"}
 SOURCE_LABEL = {"private_api": "Proxy Api", "private_api2": "Proxy Api 2", "socialcrawl": "SocialCrawl", "hasdata": "HasData",
-                "userbot": "Userbot", "timer": "Timer", "storybot": "Story Bot", "test": "Test"}
+                "userbot": "Userbot", "timer": "Timer", "storybot": "Story Bot", "test": "Test", "profilebot": "Profile Bot"}
 STATUS_EMOJI = {"active": "🟢", "banned": "🔴", "private": "🔒", "inaccessible": "⛔", "restricted": "⚠️",
                 "deleted": "🗑", "removed_early": "🗑", "expired": "⌛"}
 
@@ -225,7 +225,7 @@ def build_down(t: dict, o: Outcome | None, extra: dict) -> str:
 
 
 def build_back_online(t: dict, o: Outcome | None, extra: dict) -> str:
-    tf = [f"⏱ <b>Was down for:</b> {fmt_duration(extra.get('downtime'))}",
+    tf = [f"⏱ <b>Time Taken For Unban:</b> {fmt_hms_long(extra.get('downtime'))}",
           f"↩️ <b>Previous state:</b> {esc(extra.get('was'))}"]
     if not extra.get("_hide"):
         tf.append(f"🔎 <b>Source:</b> {_src(o)}")

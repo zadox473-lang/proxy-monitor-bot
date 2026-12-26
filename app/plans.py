@@ -124,6 +124,12 @@ async def limit_for(db, uid: int, is_admin: bool, user_max: int | None = None):
     """Target limit of an account. None = unlimited (owner, or an admin the owner never limited)."""
     if uid in cfg.ADMIN_IDS:
         return None
+    try:                                                          # a personal limit set by the admin for this user
+        cu = await db.one("SELECT targets FROM user_custom WHERE tg_id=? AND targets IS NOT NULL", (uid,))
+    except Exception:
+        cu = None
+    if cu:
+        return cu["targets"]
     if is_admin:
         row = await db.one("SELECT max_targets FROM admin_limits WHERE tg_id=?", (uid,))
         return row["max_targets"] if row else None

@@ -174,7 +174,14 @@ class Engine:
         self.on_admin_alert: Callable[[str, str], Awaitable[None]] | None = None
 
     # ------------------------------------------------------------ settings
-    async def interval_seconds(self, platform: str, ttype: str) -> int:
+    async def interval_seconds(self, platform: str, ttype: str, owner_id: int | None = None) -> int:
+        if owner_id:                                              # a personal interval set by the admin for this user
+            try:
+                cu = await self.db.one("SELECT interval FROM user_custom WHERE tg_id=? AND interval IS NOT NULL", (owner_id,))
+            except Exception:
+                cu = None
+            if cu:
+                return max(60, int(cu["interval"]) * 60)
         mins = await self.db.sget_int(f"iv.{platform}.{ttype}", DEFAULT_IV.get((platform, ttype), 10))
         return max(60, mins * 60)
 
@@ -260,7 +267,12 @@ class Engine:
         if (p, ty) == ("instagram", "account"):
             return await self._private_ig(t["norm"])
         if (p, ty) == ("instagram", "verify"):
-            # blue-tick watch: your private API first (2 attempts), paid APIs only if both fail
+            # blue-tick watch: the Profile Bot (through the userbot) first, then your private API (2 attempts), paid APIs only if both fail
+            from . import profilebot
+            if await profilebot.enabled(self.db):
+                pb = await profilebot.probe(self.userbot, self.db, t["norm"])
+                if pb.kind == "ok" and (pb.data or {}).get("verified") is not None:
+                    return pb
             o = await self.fetch_profile(t["norm"])
             if o.kind != "ok":
                 return Outcome("error", o.source, detail=f"profile check: {o.kind} {o.detail or ''}".strip()[:150])
@@ -318,6 +330,11 @@ class Engine:
 
     async def fetch_profile(self, username: str) -> Outcome:
         """Profile details. ALWAYS your private API first (2 attempts); paid APIs only if both fail."""
+        if await self.db.sget("profile_bot_details") == "1":       # Telegram UB (profile bot) first, if switched on
+            from . import profilebot
+            pb = await profilebot.probe(self.userbot, self.db, username)
+            if pb.kind == "ok":
+                return pb
         o = Outcome("error", "none", detail="no provider answered")
         n_try = await self._attempts("instagram")                 # one API: 2 tries; two APIs: API 1 then API 2
         for attempt in range(n_try):
@@ -341,6 +358,11 @@ class Engine:
 
     async def probe(self, platform: str, ttype: str, nt: dict) -> Outcome:
         """Used when adding a target: one check (+confirmation for ambiguous IG results)."""
+        if (platform, ttype) == ("instagram", "account") and await self.db.sget("profile_bot_details") == "1":
+            from . import profilebot
+            pb = await profilebot.probe(self.userbot, self.db, nt["norm"])
+            if pb.kind == "ok":
+                return pb
         fake = {"platform": platform, "ttype": ttype, "norm": nt["norm"], "value": nt["value"],
                 "meta": json.dumps(nt["meta"])}
         o = await self.run_check(fake)
@@ -452,7 +474,7 @@ class Engine:
             elif fails > 0 and o.kind != "ok":
                 delay = await self.db.sget_int("fail_retry_seconds", 60)       # re-check quickly after a fail
             else:
-                delay = await self.interval_seconds(t["platform"], t["ttype"])
+                delay = await self.interval_seconds(t["platform"], t["ttype"], t["owner_id"])
             upd["next_check_at"] = int(now + delay * random.uniform(1.0, 1.08))
         await self.db.update("targets", t["id"], **upd)
 

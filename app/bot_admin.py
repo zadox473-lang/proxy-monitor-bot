@@ -16,6 +16,7 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, Message
 
 from . import keyboards as K
+from . import perms
 from . import notify as N
 from . import providers
 from .bot import Access, ctx, safe_edit
@@ -108,12 +109,15 @@ def _back(to: str = "ad:home") -> object:
 
 # ------------------------------------------------------------------ home / dashboard
 def home_kb(maint: bool = False, owner: bool = False):
-    extra = [[K.B("🧪 Test Alert", "ta:home", "primary")], [K.B("📣 Force Join", "ad:fj", "success")]] if owner else []
+    extra = [[K.B("🧪 Test Alert", "ta:home", "primary")], [K.B("📣 Force Join", "ad:fj", "success")],
+             [K.B("🔔 Admin Activity", "ad:au", "primary")],
+             [K.B("🛡 Admin Permissions", "ad:ap", "primary")]] if owner else []
     return K.kb([K.B("📊 Dashboard", "ad:dash", "primary"), K.B("📋 All Targets", "ad:wl:0", "primary")],
                 [K.B("⏱ Intervals", "ad:iv"), K.B("⚙️ General", "ad:gen")],
                 [K.B("🔌 Private APIs", "ad:papi", "success"), K.B("🔑 API Keys", "ad:keys", "success")],
                 [K.B("🎞 Story Bot", "ad:sbot", "primary"), K.B("🌐 Proxies", "ad:px")],
-                [K.B("🤖 Userbot (Telegram)", "ad:ub"), K.B("👥 Users", "ad:us")],
+                [K.B("👤 Profile Bot", "ad:pb", "primary")],
+                [K.B("📱 Telegram UB", "ad:ub"), K.B("👥 Users", "ad:us")],
                 [K.B("📡 Status Feed (channel / group)", "ad:fd", "primary")],
                 [K.B("💎 Premium Emoji", "ad:pm", "primary")],
                 [K.B("💎 Plans & Referral", "ad:pl", "success"), K.B("📦 Backup", "ad:bk", "primary")],
@@ -126,18 +130,25 @@ def home_kb(maint: bool = False, owner: bool = False):
 @router.message(Command("admin"))
 async def cmd_admin(m: Message, state: FSMContext):
     await state.clear()
-    await m.answer("🛠 <b>Admin Panel</b>", reply_markup=home_kb(await _maint(), m.from_user.id in cfg.ADMIN_IDS))
+    await m.answer("🛠 <b>Admin Panel</b>", reply_markup=await perms.filtered(home_kb(await _maint(), m.from_user.id in cfg.ADMIN_IDS), m.from_user.id))
 
 
 @router.callback_query(F.data == "ad:home")
 async def cb_home(c: CallbackQuery, state: FSMContext):
     await state.clear()
-    await safe_edit(c.message, "🛠 <b>Admin Panel</b>\n\nWhat would you like to configure?", home_kb(await _maint(), c.from_user.id in cfg.ADMIN_IDS))
+    await safe_edit(c.message, "🛠 <b>Admin Panel</b>\n\nWhat would you like to configure?", await perms.filtered(home_kb(await _maint(), c.from_user.id in cfg.ADMIN_IDS), c.from_user.id))
     await c.answer()
 
 
 @router.callback_query(F.data == "ad:dash")
 async def cb_dash(c: CallbackQuery):
+    from . import dashboard
+    text, kb = await dashboard.render(c.from_user.id in cfg.ADMIN_IDS, c.from_user.id)
+    await safe_edit(c.message, text, kb)
+    await c.answer()
+
+
+async def _cb_dash_old(c: CallbackQuery):
     db = ctx.db
     by = await db.q("SELECT status, COUNT(*) n FROM targets GROUP BY status")
     px = await ctx.engine.proxies.stats()
@@ -447,10 +458,10 @@ async def view_sbot():
     cur = await ctx.db.sget("story_bot") or DEFAULT_STORY_BOT
     ub = await ctx.engine.userbot.status()
     text = ("🎞 <b>Story Bot</b>\n"
-            "Instagram stories and reels are checked by your Userbot, which sends each link to this downloader bot.\n"
+            "Instagram stories and reels are checked by your Telegram UB, which sends each link to this downloader bot.\n"
             "Reel details (owner, caption) come from SocialCrawl once, when the reel is added.\n\n"
             f"🤖 Bot: <b>@{esc(cur)}</b>\n"
-            f"👤 Userbot: {'✅ ' + esc(ub.get('name', '')) if ub.get('logged_in') else '❌ not logged in (Admin → Userbot)'}\n\n"
+            f"📱 Telegram UB: {'✅ ' + esc(ub.get('name', '')) if ub.get('logged_in') else '❌ not logged in (Admin → Telegram UB)'}\n\n"
             "Video / photo received = it is live.\n“Media not found or unavailable” = re-checked after 1 min, then alerted.")
     return text, K.kb([K.B("✏️ Change bot", "ad:sb:set", "success"), K.B("🧪 Test a link", "ad:sb:test", "primary")],
                       [K.B("« Admin Panel", "ad:home")])
@@ -600,6 +611,7 @@ async def got_proxies(m: Message, state: FSMContext):
         return await m.answer("❌ The file/text is empty.", reply_markup=_back("ad:px"))
     await state.clear()
     res = await ctx.engine.proxies.add_many(text)
+    await ctx.db.note("Proxies uploaded", f"{res['added']} added • {res['duplicates']} duplicate • {res['invalid']} invalid")
     wait = await m.answer(f"➕ Added {res['added']} • duplicate {res['duplicates']} • invalid {res['invalid']}\n🧪 Testing...")
     t = await ctx.engine.proxies.test_all() if res["added"] else None
     view, kb = await view_proxies()
@@ -628,11 +640,11 @@ async def cb_pxd(c: CallbackQuery):
 async def view_userbot():
     st = await ctx.engine.userbot.status()
     if st.get("logged_in"):
-        text = (f"🤖 <b>Userbot</b>\n\n✅ Logged in: <b>{esc(st.get('name'))}</b>\n"
+        text = (f"📱 <b>Telegram UB</b>\n\n✅ Logged in: <b>{esc(st.get('name'))}</b>\n"
                 f"📱 {esc(st.get('phone'))}" + (f"  @{esc(st['username'])}" if st.get("username") else ""))
         kb = K.kb([K.B("🚪 Logout", "ad:ubo", "danger")], [K.B("« Admin Panel", "ad:home")])
     else:
-        text = "🤖 <b>Userbot</b>\n\n❌ Not logged in. Login is required for Telegram channel monitoring."
+        text = "📱 <b>Telegram UB</b>\n\n❌ Not logged in. Login is required for Telegram channel monitoring."
         kb = K.kb([K.B("🔐 Login (OTP)", "ad:ubl", "success")], [K.B("« Admin Panel", "ad:home")])
     return text, kb
 
@@ -662,7 +674,7 @@ async def cb_ub_login(c: CallbackQuery, state: FSMContext):
         await safe_edit(c.message, "📱 Send the phone number (with country code)\nExample: <code>+919876543210</code>", _back("ad:ub"))
     else:
         await state.set_state(A.ub_id)
-        await safe_edit(c.message, "🔐 <b>Userbot login</b>\n\nFirst, get your <b>api_id</b> from <a href=\"https://my.telegram.org\">my.telegram.org</a> → "
+        await safe_edit(c.message, "🔐 <b>Telegram UB login</b>\n\nFirst, get your <b>api_id</b> from <a href=\"https://my.telegram.org\">my.telegram.org</a> → "
                         "API development tools.\n\nSend the <b>api_id</b> (numbers only):", _back("ad:ub"))
     await c.answer()
 
@@ -725,7 +737,7 @@ async def got_ub_code(m: Message, state: FSMContext):
         return await m.answer("🔒 Send your 2-step verification password (your message will be deleted):", reply_markup=_back("ad:ub"))
     await state.clear()
     text, kb = await view_userbot()
-    await m.answer("✅ <b>Userbot logged in!</b>\n\n" + text, reply_markup=kb)
+    await m.answer("✅ <b>Telegram UB logged in!</b>\n\n" + text, reply_markup=kb)
 
 
 @router.message(A.ub_pass, F.text)
@@ -738,7 +750,7 @@ async def got_ub_pass(m: Message, state: FSMContext):
         return await m.answer(f"❌ {esc(str(e))}", reply_markup=_back("ad:ub"))
     await state.clear()
     text, kb = await view_userbot()
-    await m.answer("✅ <b>Userbot logged in!</b>\n\n" + text, reply_markup=kb)
+    await m.answer("✅ <b>Telegram UB logged in!</b>\n\n" + text, reply_markup=kb)
 
 
 # ------------------------------------------------------------------ users / access
@@ -746,8 +758,10 @@ USER_Q: dict = {}          # admin id -> current search text
 PER_PAGE = 8
 
 
-async def view_users(page: int = 0, q: str = ""):
+async def view_users(page: int = 0, q: str = "", viewer_id: int | None = None):
     q = (q or "").strip().lstrip("@")
+    see = viewer_id is None or await perms.sees_all(ctx.db, viewer_id)
+    cnt = (lambda n: f" • {n} targets") if see else (lambda n: "")
     where, args = "", ()
     if q:
         like = "%" + q + "%"
@@ -764,9 +778,9 @@ async def view_users(page: int = 0, q: str = ""):
         if u["tg_id"] in cfg.ADMIN_IDS:
             kbrows.append([K.B(f"👑 {name} • Owner", f"ad:uv:{u['tg_id']}")])
         elif u["is_admin"]:
-            kbrows.append([K.B(f"🛡 {name} • Admin • {u['n']} targets", f"ad:uv:{u['tg_id']}", "primary")])
+            kbrows.append([K.B(f"🛡 {name} • Admin{cnt(u['n'])}", f"ad:uv:{u['tg_id']}", "primary")])
         else:
-            kbrows.append([K.B(f"{'✅' if u['is_allowed'] else '⛔'} {name} • {u['n']} targets", f"ad:uv:{u['tg_id']}",
+            kbrows.append([K.B(f"{'✅' if u['is_allowed'] else '⛔'} {name}{cnt(u['n'])}", f"ad:uv:{u['tg_id']}",
                                "success" if u["is_allowed"] else "danger")])
     if pages > 1:
         nav = []
@@ -795,7 +809,7 @@ async def view_user(uid: int, viewer_id: int):
     text = (f"👤 <b>{esc(u['full_name'] or 'User')}</b>\n\n"
             f"🆔 <code>{uid}</code>\n🔗 {('@' + esc(u['username'])) if u['username'] else '—'}\n"
             f"🎭 Role: <b>{role}</b>\n{'✅ Allowed' if (u['is_allowed'] or u['is_admin']) else '⛔ Blocked'}\n"
-            f"📋 Targets: <b>{u['n']}</b>")
+            + (f"\n📋 Targets: <b>{u['n']}</b>" if await perms.sees_all(ctx.db, viewer_id) else ""))
     rows = []
     if not owner:
         if not u["is_admin"]:
@@ -805,6 +819,8 @@ async def view_user(uid: int, viewer_id: int):
                              "danger" if u["is_admin"] else "primary")])
         else:
             text += "\n\n<i>Only the owner can change admin rights.</i>"
+    if not owner:
+        rows.append([K.B("🎁 Plan & Limits", f"uc:{uid}", "primary")])
     rows.append([K.B("« Users", "ad:us:0")])
     return text, K.kb(*rows)
 
@@ -813,7 +829,7 @@ async def view_user(uid: int, viewer_id: int):
 async def cb_us(c: CallbackQuery, state: FSMContext):
     await state.clear()
     USER_Q.pop(c.from_user.id, None)
-    text, kb = await view_users()
+    text, kb = await view_users(viewer_id=c.from_user.id)
     await safe_edit(c.message, text, kb)
     await c.answer()
 
@@ -821,7 +837,7 @@ async def cb_us(c: CallbackQuery, state: FSMContext):
 @router.callback_query(F.data.startswith("ad:us:"))
 async def cb_us_page(c: CallbackQuery, state: FSMContext):
     await state.clear()
-    text, kb = await view_users(int(c.data.split(":")[2]), USER_Q.get(c.from_user.id, ""))
+    text, kb = await view_users(int(c.data.split(":")[2]), USER_Q.get(c.from_user.id, ""), c.from_user.id)
     await safe_edit(c.message, text, kb)
     await c.answer()
 
@@ -838,7 +854,7 @@ async def cb_usq(c: CallbackQuery, state: FSMContext):
 async def got_user_search(m: Message, state: FSMContext):
     USER_Q[m.from_user.id] = m.text.strip()[:40]
     await state.clear()
-    text, kb = await view_users(0, USER_Q[m.from_user.id])
+    text, kb = await view_users(0, USER_Q[m.from_user.id], m.from_user.id)
     await m.answer(text, reply_markup=kb)
 
 
@@ -853,7 +869,7 @@ async def cb_maint(c: CallbackQuery, state: FSMContext):
     await ctx.db.sset("maintenance", "1" if on else "0")
     note = ("🔴 Maintenance mode is <b>ON</b>.\nOnly the owner and admins can use the bot." if on
             else "🟢 Maintenance mode is <b>OFF</b>.\nEveryone with access can use the bot again.")
-    await safe_edit(c.message, "🛠 <b>Admin Panel</b>\n\n" + note, home_kb(on, c.from_user.id in cfg.ADMIN_IDS))
+    await safe_edit(c.message, "🛠 <b>Admin Panel</b>\n\n" + note, await perms.filtered(home_kb(on, c.from_user.id in cfg.ADMIN_IDS), c.from_user.id))
     await c.answer("Maintenance ON" if on else "Maintenance OFF")
 
 
@@ -917,7 +933,7 @@ async def got_user_add(m: Message, state: FSMContext):
     await state.clear()
     from .bot import send
     await send(uid, "✅ Access granted! Send /start to begin.")
-    text, kb = await view_users()
+    text, kb = await view_users(viewer_id=m.from_user.id)
     await m.answer(f"✅ Access granted to <code>{uid}</code>.\n\n" + text, reply_markup=kb)
 
 
@@ -926,9 +942,11 @@ async def got_user_add(m: Message, state: FSMContext):
 async def cb_all_targets(c: CallbackQuery):
     page = int(c.data.split(":")[2])
     per = 8
-    total = await ctx.db.scalar("SELECT COUNT(*) FROM targets")
-    rows = await ctx.db.q("SELECT t.*, u.username owner FROM targets t LEFT JOIN users u ON u.tg_id=t.owner_id "
-                          "ORDER BY t.id DESC LIMIT ? OFFSET ?", (per, page * per))
+    allt = await perms.sees_all(ctx.db, c.from_user.id)
+    where, args = ("", ()) if allt else (" WHERE t.owner_id=?", (c.from_user.id,))
+    total = await ctx.db.scalar("SELECT COUNT(*) FROM targets t" + where, args)
+    rows = await ctx.db.q("SELECT t.*, u.username owner FROM targets t LEFT JOIN users u ON u.tg_id=t.owner_id" + where +
+                          " ORDER BY t.id DESC LIMIT ? OFFSET ?", args + (per, page * per))
     kb = [[K.B(f"{N.build_list_line(t)[:44]} • {('@' + t['owner']) if t['owner'] else t['owner_id']}", f"t:{t['id']}")] for t in rows]
     nav = []
     if page > 0:
@@ -938,5 +956,5 @@ async def cb_all_targets(c: CallbackQuery):
     if nav:
         kb.append(nav)
     kb.append([K.B("« Admin Panel", "ad:home")])
-    await safe_edit(c.message, f"📋 <b>All Targets</b> ({total})\nTap a target to view details, re-check or remove it.", K.kb(*kb))
+    await safe_edit(c.message, f"📋 <b>{'All Targets' if allt else 'My Targets'}</b> ({total})\nTap a target to view details, re-check or remove it.", K.kb(*kb))
     await c.answer()

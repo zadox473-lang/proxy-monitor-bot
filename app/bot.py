@@ -271,6 +271,13 @@ class Access(BaseMiddleware):
             return
         if row["is_allowed"] or row["is_admin"]:
             data["user"] = row
+            if row["is_admin"] or is_env_admin:                # tell the Admin Activity log who is acting
+                from .db import ACTOR
+                ACTOR.set((u.id, (row["full_name"] or "Admin") + (f" (@{row['username']})" if row["username"] else "") + f" · ID {u.id}"))
+            if row["is_admin"] and not is_env_admin:                # features the owner switched off for this admin
+                from . import perms
+                if await perms.deny(event, u.id):
+                    return
             if not (row["is_admin"] or is_env_admin):          # Force Join: owner and admins are never blocked
                 from . import forcejoin
                 if await forcejoin.guard(event, u.id):
@@ -431,7 +438,7 @@ async def cb_type(c: CallbackQuery, state: FSMContext):
 async def _create_target(uid: int, d: dict, o: Outcome | None) -> dict:
     """d: platform, ttype, norm, value, meta, status"""
     now = int(time.time())
-    iv = await ctx.engine.interval_seconds(d["platform"], d["ttype"])
+    iv = await ctx.engine.interval_seconds(d["platform"], d["ttype"], uid)
     upd: dict = {}
     t_stub = {"snapshot": None}
     if o and o.kind == "ok":
@@ -475,10 +482,14 @@ async def got_value(m: Message, state: FSMContext, user: dict):
     wait = await m.answer("🔎 Checking...")
     o = await ctx.engine.probe(p, ty, nt)
     base = {"platform": p, "ttype": ty, **nt}
+    if o.kind == "ok" and ty == "account" and p in ASK_FIRST:
+        await state.set_state(None)                                        # profile found: ask before monitoring
+        await state.update_data(pending_ok={"base": base, "source": o.source, "data": o.data})
+        return await safe_edit(wait, _found_text(nt, o), K.kb([K.B("✅ Yes, start monitoring", "aok:y", "success")], [K.B("❌ No", "aok:n", "danger")]))
     if o.kind == "ok":
         await state.clear()
         t = await _create_target(m.from_user.id, base, o)
-        iv = (await ctx.engine.interval_seconds(p, ty)) // 60
+        iv = (await ctx.engine.interval_seconds(p, ty, m.from_user.id)) // 60
         prof = await ctx.engine.fetch_profile(nt["meta"]["handle"]) if ty == "story" else None
         info = prof if (prof is not None and prof.kind == "ok") else o
         if (info.data or {}).get("avatar"):
@@ -509,8 +520,57 @@ async def got_value(m: Message, state: FSMContext, user: dict):
         why = f"The check could not be completed ({'temporary problem' if hide_src else esc(o.detail)[:100]}"
     await state.set_state(None)
     await state.update_data(pending=base)
+    if base["status"] != "active" and ty == "account" and p in ASK_FIRST:           # no details: offer unban monitoring
+        return await safe_edit(wait, f"🔍 <b>No details found</b> for <b>{esc(nt['display'])}</b>\n\n"
+                               "<blockquote>The profile is not available right now (banned, removed or not found).</blockquote>\n"
+                               "Do you want me to <b>monitor it for unban</b>?\nYou will get an alert the moment it is back online.",
+                               K.kb([K.B("✅ Yes, monitor unban", "addany", "success")], [K.B("❌ No", "m:main", "danger")]))
     await safe_edit(wait, f"⚠️ {why}{'' if hide_src else ', source: ' + esc(o.source)}).\n\nAdd it to your watchlist anyway? "
                     + ("You will receive a <b>Back Online</b> alert when it returns." if base["status"] != "active" else ""), K.add_anyway())
+
+
+ASK_FIRST = {"instagram", "facebook"}          # accounts here are confirmed with the user before monitoring starts
+
+
+def _found_text(nt: dict, o: Outcome) -> str:
+    d = o.data or {}
+    n = lambda v: f"{v:,}" if isinstance(v, int) else "—"                       # noqa: E731
+    L = [f"👤 {esc(nt['display'])}"]
+    if d.get("full_name"):
+        L.append(f"📝 {esc(d['full_name'])}")
+    L.append(f"👥 {n(d.get('followers'))} followers • {n(d.get('following'))} following • {n(d.get('posts'))} posts")
+    if d.get("private") is not None:
+        L.append("🔒 Private: " + ("Yes" if d["private"] else "No"))
+    return ("✅ <b>Profile found</b>\n<blockquote>" + "\n".join(L) + "</blockquote>\n\n"
+            "Do you want me to <b>monitor this account for a ban</b>?\nYou will get a detailed alert as soon as it is banned or removed.")
+
+
+@router.callback_query(F.data == "aok:y")
+async def cb_add_ok(c: CallbackQuery, state: FSMContext, user: dict):
+    d = (await state.get_data()).get("pending_ok")
+    if not d:
+        return await c.answer("Session expired — please start again with Add", show_alert=True)
+    await state.clear()
+    base, o = d["base"], Outcome("ok", d["source"], d["data"])
+    t = await _create_target(c.from_user.id, base, o)
+    iv = (await ctx.engine.interval_seconds(base["platform"], base["ttype"], c.from_user.id)) // 60
+    if (o.data or {}).get("avatar"):
+        await avatars.save(t["id"], o.data["avatar"])
+    try:
+        await c.message.delete()
+    except Exception:
+        pass
+    await c.answer("Monitoring started")
+    _by, hide = await _viewer(c.message.chat.id)
+    return await send_card(c.message.chat.id, t, "added", o, {"_hide": hide}, N.build_added(t, o, iv, None, hide=hide),
+                           K.target_actions(t), interval_min=None if hide else iv)
+
+
+@router.callback_query(F.data == "aok:n")
+async def cb_add_no(c: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await safe_edit(c.message, "✖ Cancelled. Nothing was added.", K.kb([K.BACK()]))
+    await c.answer()
 
 
 @router.callback_query(F.data == "addany")
@@ -520,7 +580,7 @@ async def cb_addany(c: CallbackQuery, state: FSMContext):
         return await c.answer("Session expired — please start again with Add", show_alert=True)
     await state.clear()
     t = await _create_target(c.from_user.id, d, None)
-    iv = (await ctx.engine.interval_seconds(d["platform"], d["ttype"])) // 60
+    iv = (await ctx.engine.interval_seconds(d["platform"], d["ttype"], c.from_user.id)) // 60
     _by, hide = await _viewer(c.from_user.id)
     await safe_edit(c.message, N.build_added(t, None, iv, hide=hide), K.target_actions(t))
     await c.answer("Added")
@@ -547,7 +607,11 @@ async def cb_watchlist(c: CallbackQuery, user: dict):
 
 async def _get_target(c: CallbackQuery, user: dict, tid: int) -> dict | None:
     t = await ctx.db.one("SELECT * FROM targets WHERE id=?", (tid,))
-    if not t or (t["owner_id"] != user["tg_id"] and not user["is_admin"]):
+    if t and t["owner_id"] != user["tg_id"]:
+        from .perms import sees_all
+        if not (user["is_admin"] and await sees_all(ctx.db, user["tg_id"])):
+            t = None
+    if not t:
         await c.answer("Target not found", show_alert=True)
         return None
     return t
@@ -681,6 +745,13 @@ def build(db: DB, engine: Engine) -> tuple[Bot, Dispatcher]:
     dp.include_router(testalert_mod.router)
     from . import forcejoin as forcejoin_mod
     dp.include_router(forcejoin_mod.router)
+    from . import perms as perms_mod, usercustom as usercustom_mod
+    dp.include_router(perms_mod.router)
+    dp.include_router(usercustom_mod.router)
+    from . import profilebot as profilebot_mod
+    dp.include_router(profilebot_mod.router)
+    from . import audit as audit_mod
+    dp.include_router(audit_mod.router)
     dp.include_router(feed_mod.router)
     dp.include_router(bot_admin.router)   # must come first (main router has a catch-all)
     dp.include_router(router)

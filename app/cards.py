@@ -277,6 +277,11 @@ def _dt(ts) -> str:
     return fmt_dt(ts)
 
 
+def _dur_long(sec) -> str:
+    from .util import fmt_hms_long
+    return fmt_hms_long(sec)
+
+
 def _dur(sec) -> str:
     from .util import fmt_duration
     return fmt_duration(sec)
@@ -343,7 +348,7 @@ def card_for_event(t: dict, event: str, o, extra: dict | None = None, avatar: by
     p, ty = t["platform"], t["ttype"]
     tag = f"{PLATFORM_NAME.get(p, p.upper())}  ·  {TYPE_NAME.get(ty, ty.upper())}"
     src = {"private_api": "Private API", "private_api2": "Private API 2", "socialcrawl": "SocialCrawl", "hasdata": "HasData", "userbot": "Userbot",
-           "storybot": "Story Bot", "timer": "Timer", "test": "Test"}.get(((o.source if o else "") or "").split(" ")[0], "API")
+           "storybot": "Story Bot", "timer": "Timer", "test": "Test", "profilebot": "Profile Bot"}.get(((o.source if o else "") or "").split(" ")[0], "API")
     fol, fing, posts = snap.get("followers", t.get("followers")), snap.get("following", t.get("following")), snap.get("posts", t.get("posts"))
     det = t.get("status_changed_at") or time.time()
     tf = _dur(det - t["added_at"])
@@ -373,7 +378,7 @@ def card_for_event(t: dict, event: str, o, extra: dict | None = None, avatar: by
                       footer_left=foot, **kw, **_story_prog(t, meta, ty))
 
     if event == "back_online":
-        tiles = [("Was down for", _dur(extra.get("downtime")), True)]
+        tiles = [("Time Taken For Unban", _dur_long(extra.get("downtime")), True)]
         if ty == "account":
             tiles += [("Followers", _num(fol), False), ("Following", _num(fing), False), ("Posts", _num(posts), False)]
         return render(accent="green", pill="RESTORED", headline="BACK ONLINE", sub="Account / content is live again",

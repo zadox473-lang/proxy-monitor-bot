@@ -4,8 +4,11 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 import threading
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
+
+ACTOR: ContextVar = ContextVar("actor", default=None)   # (user id, name) of the admin using the panel right now; set by the Access middleware
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users(
@@ -49,6 +52,7 @@ class DB:
         self.conn.executescript(SCHEMA)
         self.conn.commit()
         self._lock = threading.Lock()
+        self.on_change = None            # set by app.audit: told about admin changes
 
     def _q(self, sql: str, args: tuple = ()) -> list[dict]:
         with self._lock:
@@ -92,15 +96,37 @@ class DB:
             return default
 
     async def sset(self, key: str, value: str | None) -> None:
+        old = await self.sget(key) if self.on_change else None
         if value is None:
             await self.x("DELETE FROM settings WHERE key=?", (key,))
         else:
             await self.x(
                 "INSERT INTO settings(key,value) VALUES(?,?) "
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
+        if self.on_change and old != value:
+            try:
+                await self.on_change("setting", key, old, value)
+            except Exception:
+                pass
 
     async def update(self, table: str, row_id: Any, id_col: str = "id", **fields: Any) -> None:
         if not fields:
             return
+        before = None
+        if self.on_change and table == "users" and ("is_admin" in fields or "is_allowed" in fields):
+            before = await self.one(f"SELECT * FROM users WHERE {id_col}=?", (row_id,))
         cols = ", ".join(f"{k}=?" for k in fields)
         await self.x(f"UPDATE {table} SET {cols} WHERE {id_col}=?", (*fields.values(), row_id))
+        if before is not None:
+            try:
+                await self.on_change("user", row_id, before, fields)
+            except Exception:
+                pass
+
+    async def note(self, title: str, detail: str = "") -> None:
+        """Record a free-text admin action (e.g. proxies uploaded) in the Admin Activity log."""
+        if self.on_change:
+            try:
+                await self.on_change("note", title, None, detail)
+            except Exception:
+                pass

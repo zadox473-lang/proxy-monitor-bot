@@ -27,6 +27,17 @@ def esc(v) -> str:
     return html.escape("" if v is None else str(v), quote=False)
 
 
+def fmt_hms_long(seconds: float | int | None) -> str:
+    """12hr 14min 14sec  (days first from 24h: 2d 3hr 7min 21sec) - used for 'Time Taken For Unban'."""
+    if seconds is None:
+        return "N/A"
+    s = max(0, int(seconds))
+    d, rem = divmod(s, 86400)
+    h, rem = divmod(rem, 3600)
+    m, sec = divmod(rem, 60)
+    return (f"{d}d " if d else "") + f"{h}hr {m}min {sec}sec"
+
+
 def fmt_duration(seconds: float | int | None) -> str:
     """9h 7m 21s  (days shown when >= 24h: 2d 3h 7m 21s)"""
     if seconds is None:

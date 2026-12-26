@@ -120,7 +120,7 @@ class Userbot:
     # ------------------------------------------------------------ channel check
     async def check_channel(self, norm: str) -> Outcome:
         if not self.client:
-            return Outcome("error", "userbot", detail="Userbot is not logged in (Admin Panel → Userbot)")
+            return Outcome("error", "userbot", detail="Telegram UB is not logged in (Admin Panel → Telegram UB)")
         if time.time() < self._flood_until:
             return Outcome("error", "userbot", detail=f"FloodWait active ({int(self._flood_until - time.time())}s left)")
         from telethon.tl import functions
@@ -165,7 +165,7 @@ class Userbot:
     # ------------------------------------------------------------ Telegram bot check
     async def check_bot(self, norm: str) -> Outcome:
         if not self.client:
-            return Outcome("error", "userbot", detail="Userbot is not logged in (Admin Panel → Userbot)")
+            return Outcome("error", "userbot", detail="Telegram UB is not logged in (Admin Panel → Telegram UB)")
         if time.time() < self._flood_until:
             return Outcome("error", "userbot", detail=f"FloodWait active ({int(self._flood_until - time.time())}s left)")
         from telethon.tl import functions
@@ -204,7 +204,7 @@ class Userbot:
         media (video/photo/file) came back -> alive ("ok");  'Media not found or unavailable' -> "gone";
         bot silent / any error -> "error" (never counted as removal)."""
         if not self.client:
-            return Outcome("error", "storybot", detail="Userbot is not logged in (Admin → Userbot)")
+            return Outcome("error", "storybot", detail="Telegram UB is not logged in (Admin → Telegram UB)")
         bot_username = bot_username.lstrip("@")
         async with self._probe_lock:                       # one request at a time to that bot
             try:
