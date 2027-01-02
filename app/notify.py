@@ -16,7 +16,8 @@ PLATFORM = {
 TYPE_LABEL = {"account": "Account", "reel": "Reel", "story": "Story", "channel": "Channel",
               "verify": "Verification", "bot": "Bot"}
 SOURCE_LABEL = {"private_api": "Proxy Api", "private_api2": "Proxy Api 2", "socialcrawl": "SocialCrawl", "hasdata": "HasData",
-                "userbot": "Userbot", "timer": "Timer", "storybot": "Story Bot", "test": "Test", "profilebot": "Profile Bot"}
+                "userbot": "Userbot", "timer": "Timer", "storybot": "Story Bot", "test": "Test", "profilebot": "Profile Bot",
+                "proxy_check": "Proxy Check", "apify": "Apify"}
 STATUS_EMOJI = {"active": "🟢", "banned": "🔴", "private": "🔒", "inaccessible": "⛔", "restricted": "⚠️",
                 "deleted": "🗑", "removed_early": "🗑", "expired": "⌛"}
 

@@ -38,9 +38,15 @@ class Scheduler:
                 sem = asyncio.Semaphore(max(1, conc))
                 from . import trial as _tr
                 extra_sql, extra_args = await _tr.due_filter(self.db, int(now))
+                from . import killswitch as _ks
+                ks_sql, ks_args = await _ks.owner_filter(self.db)           # Emergency Stop: only the owner's targets run
+                extra_sql, extra_args = extra_sql + ks_sql, tuple(extra_args) + ks_args
+                # pace the start of checks (default 60/min): a restore or a restart must not fire every target in the same second
+                per_min = await self.db.sget_int("checks_per_min", 60)
+                budget = 100 if per_min <= 0 else max(1, -(-per_min // 12))          # the loop ticks every 5s = 12 times a minute
                 due = await self.db.q(
                     "SELECT id FROM targets WHERE is_active=1 AND paused=0" + extra_sql + " AND (next_check_at IS NULL OR next_check_at<=?) "
-                    "ORDER BY next_check_at LIMIT 100", extra_args + (int(now),))
+                    "ORDER BY next_check_at LIMIT ?", extra_args + (int(now), budget))
                 for r in due:
                     tid = r["id"]
                     if tid in self._running:
@@ -53,7 +59,7 @@ class Scheduler:
                     task.add_done_callback(self._tasks.discard)
 
                 mins = await self.db.sget_int("proxy_autotest_minutes", 30)
-                if mins > 0 and now - self._last_proxy_test > mins * 60:
+                if mins > 0 and (await self.db.sget('px_autotest', '1')) == '1' and now - self._last_proxy_test > mins * 60:
                     self._last_proxy_test = now
                     st = await self.proxies.stats()
                     if st["total"]:

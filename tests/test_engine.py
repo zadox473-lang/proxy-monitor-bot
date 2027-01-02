@@ -186,13 +186,20 @@ def test_infra_errors_never_become_ban():
     run(flow())
 
 
+async def _true(): return True
+
+
 def test_no_confirm_api_declares_after_n_fails_unconfirmed():
     db, net, eng, events = setup()
     net.private = Resp(200, FETCH_FAILED)
     tid = run(add_target(db, "instagram", "account", "eluvieon"))
 
     async def flow():
+        eng._canary_ok = lambda *a, **k: _true()                         # the known-live check passes: the API really says "not found"
         await eng.process(tid)
+        r = await eng.process(tid)
+        assert r["target"]["status"] == "active" and not events          # no confirmation API -> a ban is NOT announced
+        await db.sset("allow_unconfirmed", "1")                          # owner explicitly allows unconfirmed bans
         r = await eng.process(tid)
         assert r["target"]["status"] == "banned" and "unconfirmed" in N.build_event(r["target"], "down", r["outcome"], events[-1][2])
     run(flow())

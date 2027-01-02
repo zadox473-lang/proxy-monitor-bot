@@ -30,6 +30,8 @@ DEFAULT_IV = {
 }
 # services that become usable as soon as the admin adds an API for them (Admin Panel -> Private APIs)
 NEW_SERVICES = ("snapchat", "x", "youtube", "github", "pinterest")
+MAIN_APIS = ("socialcrawl", "hasdata", "apify")          # paid / limited: only ever asked to CONFIRM a ban
+CANARY = {"instagram": "instagram", "tiktok": "tiktok", "facebook": "facebook"}   # a profile that certainly exists
 SERVICE_NAME = {"snapchat": "Snapchat", "x": "X (Twitter)", "youtube": "YouTube", "github": "GitHub", "pinterest": "Pinterest"}
 _SVC = {   # url regex (captures the handle), handle regex, example
     "snapchat": (r"snapchat\.com/(?:add/|@)?([A-Za-z0-9._-]+)", r"[A-Za-z][A-Za-z0-9._-]{2,14}", "username"),
@@ -172,6 +174,7 @@ class Engine:
         self.on_event: Event | None = None          # async (target, event, outcome, extra)
         self.on_check: Callable[..., Awaitable[None]] | None = None   # async (target, outcome, info) after EVERY check
         self.on_admin_alert: Callable[[str, str], Awaitable[None]] | None = None
+        self._health: dict[str, tuple[float, bool]] = {}      # source -> (checked at, answered correctly for a known-live profile)
 
     # ------------------------------------------------------------ settings
     async def interval_seconds(self, platform: str, ttype: str, owner_id: int | None = None) -> int:
@@ -184,6 +187,23 @@ class Engine:
                 return max(60, int(cu["interval"]) * 60)
         mins = await self.db.sget_int(f"iv.{platform}.{ttype}", DEFAULT_IV.get((platform, ttype), 10))
         return max(60, mins * 60)
+
+    async def _flag(self, key: str, default: str = "1") -> bool:
+        return (await self.db.sget(key, default)) == "1"
+
+    async def _canary_ok(self, name: str, fn) -> bool:
+        """Does this source still give a normal answer for a profile that certainly exists? Cached (10 min ok / 2 min failed).
+        This is what stops a broken API or a blocked proxy from being read as 'the account is banned'."""
+        now = time.time()
+        c = self._health.get(name)
+        if c and now - c[0] < (600 if c[1] else 120):
+            return c[1]
+        try:
+            ok = (await fn()).kind == "ok"
+        except Exception:
+            ok = False
+        self._health[name] = (now, ok)
+        return ok
 
     async def _need(self, key: str) -> int:
         return max(1, await self.db.sget_int(key, 2))
@@ -235,6 +255,12 @@ class Engine:
             o = await self._private_call(url, username)
             if i > 0 and o.source == "private_api":
                 o.source = "private_api2"
+            canary = CANARY.get(platform)
+            if o.kind == "suspect" and canary and username.lower() != canary:
+                if not await self._canary_ok("api:" + url, lambda u=url, cn=canary: self._private_call(u, cn)):
+                    await self.alert_admin("apidown:" + url[:60], f"⚠️ A private API ({url.split('/')[2] if '//' in url else url}) is not answering correctly, "
+                                           f"even for a profile that exists. It is skipped until it recovers.")
+                    o = Outcome("error", o.source, detail=f"API looks down (known-live check failed): {o.detail}")
             if o.kind == "ok":
                 return o
             if best is None or (o.kind == "suspect" and best.kind != "suspect"):
@@ -258,6 +284,60 @@ class Engine:
             return o
         return await providers.private_ig(url, username, None)         # all proxies bad -> direct
 
+    # ------------------------------------------------------------ Instagram account pipeline
+    async def _ig_proxy(self, username: str) -> Outcome:
+        """Step 1: Instagram's public profile through your proxies (free). Up to 3 different proxies."""
+        tried: list[str] = []
+        last = Outcome("error", "proxy_check", detail="no working proxy")
+        for _ in range(3):
+            px = await self.proxies.pick(exclude=tried)
+            if not px:
+                break
+            tried.append(px)
+            o = await providers.ig_via_proxy(username, px)
+            if o.kind == "error":
+                await self.proxies.mark(px, False, err=o.detail)
+                last = o
+                continue
+            await self.proxies.mark(px, True)
+            if o.kind == "suspect" and username.lower() != CANARY["instagram"]:
+                if not await self._canary_ok("proxy", lambda p=px: providers.ig_via_proxy(CANARY["instagram"], p)):
+                    last = Outcome("error", "proxy_check", detail="proxies cannot see Instagram right now (known-live check failed)")
+                    continue
+            return o
+        return last
+
+    async def ig_pipeline_steps(self, username: str, stop_at_ok: bool = True) -> list[tuple[str, Outcome]]:
+        """The free steps in order: proxies -> profile bot (Telegram UB) -> your private APIs. Used by the checker and by the admin test."""
+        steps: list[tuple[str, Outcome]] = []
+        if await self._flag("pipe_proxy") and (await self.proxies.stats())["alive"]:
+            o = await self._ig_proxy(username)
+            steps.append(("Proxies", o))
+            if o.kind == "ok" and stop_at_ok:
+                return steps
+        if await self._flag("pipe_pbot", "0") and getattr(self.userbot, "client", None):
+            from . import profilebot
+            o = await profilebot.probe(self.userbot, self.db, username)
+            steps.append(("Profile bot", o))
+            if o.kind == "ok" and stop_at_ok:
+                return steps
+        o = await self._private_ig(username)
+        steps.append(("Private APIs", o))
+        return steps
+
+    async def ig_account_check(self, username: str) -> Outcome:
+        """Any step that sees the profile => it exists (this also detects UNBAN, no paid API involved).
+        Only when every step failed to see it does the result become 'suspect' (=> consecutive fails => main-API confirmation)."""
+        steps = await self.ig_pipeline_steps(username)
+        for _, o in steps:
+            if o.kind == "ok":
+                return o
+        negs = [(n, o) for n, o in steps if o.kind == "suspect"]
+        if negs:
+            return Outcome("suspect", negs[0][1].source, detail=" | ".join(f"{n}: {o.detail}" for n, o in negs)[:300])
+        last = steps[-1][1]
+        return Outcome("error", last.source, detail=" | ".join(f"{n}: {o.kind} {o.detail}" for n, o in steps)[:300])
+
     async def run_check(self, t: dict) -> Outcome:
         p, ty = t["platform"], t["ttype"]
         meta = json.loads(t.get("meta") or "{}")
@@ -265,12 +345,12 @@ class Engine:
         no_key = Outcome("error", "socialcrawl", detail="SocialCrawl key not set (Admin Panel → Settings)")
 
         if (p, ty) == ("instagram", "account"):
-            return await self._private_ig(t["norm"])
+            return await self.ig_account_check(t["norm"])
         if (p, ty) == ("instagram", "verify"):
             # blue-tick watch: the Profile Bot (through the userbot) first, then your private API (2 attempts), paid APIs only if both fail
             from . import profilebot
             if await profilebot.enabled(self.db):
-                pb = await profilebot.probe(self.userbot, self.db, t["norm"])
+                pb = await profilebot.probe(self.userbot, self.db, t["norm"], need_verified=True)
                 if pb.kind == "ok" and (pb.data or {}).get("verified") is not None:
                     return pb
             o = await self.fetch_profile(t["norm"])
@@ -305,28 +385,50 @@ class Engine:
             return await self.userbot.check_bot(t["norm"])
         return Outcome("error", "internal", detail=f"unsupported {p}/{ty}")
 
+    async def main_used_today(self) -> int:
+        d, _, n = (await self.db.sget("main_calls") or "").partition(":")
+        return int(n) if d == time.strftime("%Y-%m-%d") and n.isdigit() else 0
+
+    async def _main_budget(self) -> bool:
+        cap = await self.db.sget_int("confirm_daily_cap", 300)
+        return cap <= 0 or await self.main_used_today() < cap
+
+    async def _main_bump(self) -> None:
+        n = await self.main_used_today() + 1
+        await self.db.x("INSERT INTO settings(key,value) VALUES('main_calls',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                        (f"{time.strftime('%Y-%m-%d')}:{n}",))          # direct write: a counter must not spam the Admin Activity log
+
+    async def _main_order(self) -> list[str]:
+        raw = (await self.db.sget("confirm_order")) or ",".join(MAIN_APIS)
+        out = [x for x in raw.split(",") if x in MAIN_APIS]
+        return out + [x for x in MAIN_APIS if x not in out]
+
+    async def _main_call(self, name: str, key: str, handle: str) -> Outcome:
+        await self._main_bump()
+        if name == "socialcrawl":
+            return await providers.sc_profile(key, "instagram", handle)
+        if name == "hasdata":
+            return await providers.hasdata_ig(key, handle)
+        return await providers.apify_ig(key, handle)
+
     async def confirm(self, t: dict) -> Outcome | None:
-        """Third-party confirmation (accounts). None => no provider configured."""
-        p = t.get("platform", "instagram")
-        if p != "instagram":
-            return None                     # HasData / SocialCrawl confirmation is for Instagram only
-        handle = t["norm"] if p == "instagram" else t["value"]
-        sc = await self.db.sget("key_socialcrawl")
-        hd = await self.db.sget("key_hasdata") if p == "instagram" else None
-        if not sc and not hd:
+        """Final check of a BAN with the limited APIs, in the order set by the owner (default SocialCrawl, HasData, Apify).
+        None => confirmation is off or no key is set (own checks are trusted). Never used to detect an unban."""
+        if t.get("platform", "instagram") != "instagram" or not await self._flag("pipe_confirm"):
             return None
-        last = Outcome("error", "none", detail="no confirmation provider answered")
-        if sc:
-            o = await providers.sc_profile(sc, p, handle)
-            if o.kind in ("ok", "gone", "private"):
+        last, asked = Outcome("error", "none", detail="no confirmation provider answered"), False
+        for name in await self._main_order():
+            key = await self.db.sget(f"key_{name}")
+            if not key:
+                continue
+            if not await self._main_budget():
+                return Outcome("error", "none", detail="daily limit for the limited APIs reached (Admin → Check Pipeline)")
+            asked = True
+            o = await self._main_call(name, key, t["norm"])
+            if o.kind in ("ok", "gone") or (o.kind == "private" and name == "socialcrawl"):
                 return o
             last = o
-        if hd:
-            o = await providers.hasdata_ig(hd, t["norm"])
-            if o.kind in ("ok", "gone"):
-                return o
-            last = o
-        return last
+        return last if asked else None
 
     async def fetch_profile(self, username: str) -> Outcome:
         """Profile details. ALWAYS your private API first (2 attempts); paid APIs only if both fail."""
@@ -335,6 +437,10 @@ class Engine:
             pb = await profilebot.probe(self.userbot, self.db, username)
             if pb.kind == "ok":
                 return pb
+        if await self._flag("px_profile") and await self._flag("pipe_proxy") and (await self.proxies.stats())["alive"]:
+            px = await self._ig_proxy(username)                    # free, through your proxies
+            if px.kind == "ok":
+                return px
         o = Outcome("error", "none", detail="no provider answered")
         n_try = await self._attempts("instagram")                 # one API: 2 tries; two APIs: API 1 then API 2
         for attempt in range(n_try):
@@ -344,16 +450,12 @@ class Engine:
                 return o
             if attempt == 0 and n_try > 1:
                 await asyncio.sleep(1.5)
-        sc = await self.db.sget("key_socialcrawl")
-        if sc:
-            c = await providers.sc_profile(sc, "instagram", username)
-            if c.kind == "ok":
-                return c
-        hd = await self.db.sget("key_hasdata")
-        if hd:
-            c = await providers.hasdata_ig(hd, username)
-            if c.kind == "ok":
-                return c
+        for name in await self._main_order():                     # the limited APIs only if everything free failed
+            key = await self.db.sget(f"key_{name}")
+            if key and await self._main_budget():
+                c = await self._main_call(name, key, username)
+                if c.kind == "ok":
+                    return c
         return o
 
     async def probe(self, platform: str, ttype: str, nt: dict) -> Outcome:
@@ -444,10 +546,20 @@ class Engine:
             upd["err_count"] = 0
             if fails >= need:
                 final: Outcome | None = o
-                if o.kind == "suspect":
+                meta = json.loads(t.get("meta") or "{}")
+                cool = await self.db.sget_int("confirm_cooldown_min", 15) * 60
+                if o.kind == "suspect" and now - meta.get("cf_ok", 0) < cool:
+                    final, fails = None, 0                  # a limited API said "alive" a moment ago: do not spend credits again yet
+                    upd.update(fails=0)
+                elif o.kind in ("suspect", "gone") and t["platform"] == "instagram" and t["ttype"] in ("account", "verify"):
                     c = await self.confirm(t)
-                    if c is None:                   # no confirmation API configured -> trust own checks
-                        final = Outcome("gone", o.source + " (unconfirmed)", detail=o.detail)
+                    if c is None:                   # confirmation is off / no key set
+                        if (await self.db.sget("allow_unconfirmed", "0")) == "1":
+                            final = Outcome("gone", o.source + " (unconfirmed)", detail=o.detail)
+                        else:                       # an Instagram ban is NEVER announced without the final API check
+                            final = None
+                            await self.alert_admin("confirm_missing", f"⚠️ Possible ban for {t['value']} NOT announced: no confirmation API answered "
+                                                   "(add a SocialCrawl / HasData / Apify key in API Keys, and keep Check Pipeline → Confirm ON).")
                     elif c.kind == "error":         # confirmation API failed -> retry next cycle, don't alert
                         final = None
                         await self.alert_admin("confirm_fail", f"⚠️ Confirmation API failed for {t['value']}: {c.detail}")
@@ -455,6 +567,8 @@ class Engine:
                         final = None
                         fails = 0
                         upd.update(fails=0)
+                        meta["cf_ok"] = int(now)
+                        upd["meta"] = json.dumps(meta)
                         self._snapshot(t, c, upd)
                     else:
                         final = c
@@ -475,10 +589,21 @@ class Engine:
                 delay = await self.db.sget_int("fail_retry_seconds", 60)       # re-check quickly after a fail
             else:
                 delay = await self.interval_seconds(t["platform"], t["ttype"], t["owner_id"])
-            upd["next_check_at"] = int(now + delay * random.uniform(1.0, 1.08))
+            upd["next_check_at"] = int(now + delay * random.uniform(0.95, 1.15))      # jitter so targets never line up
         await self.db.update("targets", t["id"], **upd)
 
         t2 = await self.db.one("SELECT * FROM targets WHERE id=?", (t["id"],))
+        if event:
+            try:                                    # the user's History screen reads this table
+                ev, eo, ex = event
+                code = "back_online" if ev == "back_online" else (ex.get("new_status") or "down") if ev == "down" else "changed"
+                dur = ex.get("downtime") if ev == "back_online" else (now - (t["added_at"] or now) if ev == "down" else None)
+                detail = "; ".join(ex.get("changes", [])) if ev == "changed" else (eo.detail or "")
+                await self.db.x("INSERT INTO events(ts,target_id,owner_id,platform,ttype,value,display_name,event,duration,source,detail) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                                (int(now), t["id"], t["owner_id"], t["platform"], t["ttype"], t["value"], t2.get("display_name") if t2 else None,
+                                 code, int(dur) if dur is not None else None, eo.source, detail[:300]))
+            except Exception:
+                log.exception("event log failed")
         if event and self.on_event:
             try:
                 await self.on_event(t2, event[0], event[1], event[2])
@@ -500,7 +625,7 @@ class Engine:
         if not d:
             return
         for col, key in (("followers", "followers"), ("following", "following"), ("posts", "posts")):
-            if d.get(key) is not None:
+            if d.get(key) is not None and not (d.get("approx") and t.get(col) is not None):      # a rounded card number (13.9K) never replaces an exact one
                 upd[col] = d[key]
         name = d.get("full_name") or d.get("title")
         if name:

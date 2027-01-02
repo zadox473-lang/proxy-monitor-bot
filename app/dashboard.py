@@ -43,7 +43,8 @@ async def render(owner: bool, uid: int | None = None):
         ub = await ctx.engine.userbot.status()
         err = await db.q("SELECT h.*, t.value FROM history h JOIN targets t ON t.id=h.target_id WHERE h.kind='error' ORDER BY h.id DESC LIMIT 3")
         sysl = [f"🌐 Proxies: <b>{px['alive']}</b> alive / {px['dead']} dead",
-                f"🔑 SocialCrawl: {'✅' if await db.sget('key_socialcrawl') else '❌'}   HasData: {'✅' if await db.sget('key_hasdata') else '❌'}",
+                f"🔑 SocialCrawl: {'✅' if await db.sget('key_socialcrawl') else '❌'}   HasData: {'✅' if await db.sget('key_hasdata') else '❌'}   Apify: {'✅' if await db.sget('key_apify') else '❌'}",
+                f"📊 Limited-API calls today: <b>{await ctx.engine.main_used_today()}</b>",
                 f"📱 Telegram UB: {'✅ ' + esc(ub.get('name', '')) if ub.get('logged_in') else '❌ not logged in'}",
                 f"🛠 Maintenance: {'🔴 ON' if maint else '🟢 OFF'}"]
         parts.append("<blockquote><b>System (owner view)</b>\n" + "\n".join(sysl) + "</blockquote>")

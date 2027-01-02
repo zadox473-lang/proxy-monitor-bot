@@ -5,6 +5,7 @@ Userbot OTP login • Users/access • All targets • Dashboard
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 import time
@@ -23,7 +24,7 @@ from .bot import Access, ctx, safe_edit
 from .config import cfg
 from .engine import DEFAULT_IV
 from .notify import PLATFORM, TYPE_LABEL
-from .util import esc, fmt_dt, set_tz
+from .util import esc, fmt_dt, is_internal_url, set_tz
 
 log = logging.getLogger(__name__)
 router = Router()
@@ -71,7 +72,7 @@ GEN = [  # key, label, lo, hi, default
     ("concurrency", "Parallel checks", 1, 30, 5),
     ("proxy_autotest_minutes", "Proxy auto-test (min, 0=off)", 0, 1440, 30),
 ]
-KEYS = {"socialcrawl": "SocialCrawl", "hasdata": "HasData"}
+KEYS = {"socialcrawl": "SocialCrawl", "hasdata": "HasData", "apify": "Apify"}
 
 
 # ------------------------------------------------------------------ pure helpers (unit-tested)
@@ -110,8 +111,9 @@ def _back(to: str = "ad:home") -> object:
 # ------------------------------------------------------------------ home / dashboard
 def home_kb(maint: bool = False, owner: bool = False):
     extra = [[K.B("🧪 Test Alert", "ta:home", "primary")], [K.B("📣 Force Join", "ad:fj", "success")],
-             [K.B("🔔 Admin Activity", "ad:au", "primary")],
-             [K.B("🛡 Admin Permissions", "ad:ap", "primary")]] if owner else []
+             [K.B("🔔 Admin Activity", "ad:au", "primary"), K.B("🧭 Check Pipeline", "ad:pp", "primary")],
+             [K.B("🛡 Admin Permissions", "ad:ap", "primary")],
+             [K.B("🛑 Emergency Stop", "ad:ks", "danger")]] if owner else []
     return K.kb([K.B("📊 Dashboard", "ad:dash", "primary"), K.B("📋 All Targets", "ad:wl:0", "primary")],
                 [K.B("⏱ Intervals", "ad:iv"), K.B("⚙️ General", "ad:gen")],
                 [K.B("🔌 Private APIs", "ad:papi", "success"), K.B("🔑 API Keys", "ad:keys", "success")],
@@ -289,6 +291,8 @@ async def got_purl(m: Message, state: FSMContext):
     url = m.text.strip().split("?")[0]
     if not url.startswith(("http://", "https://")):
         return await m.answer("❌ The URL must start with <code>http://</code> or <code>https://</code>.", reply_markup=_back("ad:gen"))
+    if m.from_user.id not in cfg.ADMIN_IDS and await asyncio.to_thread(is_internal_url, url):
+        return await m.answer("❌ Only the owner can use an address inside the server's own network.", reply_markup=_back("ad:gen"))
     await ctx.db.sset("private_api_url", url)
     await state.clear()
     ok, msg = await providers.test_private_api(url)
@@ -418,6 +422,8 @@ async def got_papi(m: Message, state: FSMContext):
     url = m.text.strip()
     if not url.startswith(("http://", "https://")):
         return await m.answer("❌ The URL must start with <code>http://</code> or <code>https://</code>.", reply_markup=_back(f"ad:ps:{p}"))
+    if m.from_user.id not in cfg.ADMIN_IDS and await asyncio.to_thread(is_internal_url, url):
+        return await m.answer("❌ Only the owner can use an address inside the server's own network.", reply_markup=_back(f"ad:ps:{p}"))
     if "{username}" not in url:
         url = url.split("?")[0]
     await ctx.db.sset(_pkey(p, n), url)
@@ -517,7 +523,8 @@ async def got_sb_test(m: Message, state: FSMContext):
 # ------------------------------------------------------------------ API keys (test first, save only if OK)
 async def view_keys():
     rows, L = [], ["🔑 <b>API Keys</b>", "", "Keys are <b>tested</b> first and saved only if the test passes.",
-                   "<i>SocialCrawl test = 1 credit • HasData test ≈ 10 credits</i>", ""]
+                   "<i>SocialCrawl test = 1 credit • HasData test ≈ 10 credits • Apify test = 1 small run</i>",
+                   "<i>These limited APIs only confirm a BAN, last of all. Order and daily limit: Admin → Check Pipeline.</i>", ""]
     for name, label in KEYS.items():
         on = bool(await ctx.db.sget(f"key_{name}"))
         L.append(f"{'✅' if on else '❌'} {label}")
@@ -569,6 +576,7 @@ async def cb_key_del(c: CallbackQuery):
 # ------------------------------------------------------------------ proxies
 async def view_proxies():
     st = await ctx.engine.proxies.stats()
+    await_flags = {k: await ctx.db.sget(k, "1") for k in ("pipe_proxy", "px_autotest", "px_profile")}
     rows = await ctx.db.q("SELECT url, alive, latency FROM proxies ORDER BY alive DESC, latency LIMIT 8")
     from .proxies import mask
     L = ["🌐 <b>Proxies</b>", "", f"✅ Alive: <b>{st['alive']}</b>   ❌ Dead: <b>{st['dead']}</b>   Total: {st['total']}", ""]
@@ -576,7 +584,13 @@ async def view_proxies():
           f"{'🟢' if r['alive'] else '🔴'} <code>{esc(mask(r['url']))}</code>" for r in rows]
     if st["total"] > 8:
         L.append(f"<i>... and {st['total'] - 8} more</i>")
+    on = lambda k: "🟢 ON" if (await_flags[k] == "1") else "🔴 OFF"           # noqa: E731
+    L += ["", f"🧭 Instagram checks via proxies: <b>{on('pipe_proxy')}</b>", f"🧪 Auto-test: <b>{on('px_autotest')}</b>",
+          f"🔎 Profile fetch via proxies: <b>{on('px_profile')}</b>"]
     kb = K.kb([K.B("📤 Upload proxy.txt", "ad:pxu", "success")],
+              [K.B(f"Monitoring via proxies: {'ON' if await_flags['pipe_proxy'] == '1' else 'OFF'}", "ad:pxm", "success" if await_flags["pipe_proxy"] == "1" else "danger")],
+              [K.B(f"Auto-test: {'ON' if await_flags['px_autotest'] == '1' else 'OFF'}", "ad:pxa", "success" if await_flags["px_autotest"] == "1" else "danger"),
+               K.B(f"Profile fetch: {'ON' if await_flags['px_profile'] == '1' else 'OFF'}", "ad:pxf", "success" if await_flags["px_profile"] == "1" else "danger")],
               [K.B("🧪 Test all", "ad:pxt", "primary"), K.B("🗑 Delete dead", "ad:pxd", "danger")],
               [K.B("« Admin Panel", "ad:home")])
     return "\n".join(L), kb
@@ -821,6 +835,8 @@ async def view_user(uid: int, viewer_id: int):
             text += "\n\n<i>Only the owner can change admin rights.</i>"
     if not owner:
         rows.append([K.B("🎁 Plan & Limits", f"uc:{uid}", "primary")])
+    if await perms.sees_all(ctx.db, viewer_id):
+        rows.append([K.B("🔍 Full details", f"ud:{uid}", "primary")])
     rows.append([K.B("« Users", "ad:us:0")])
     return text, K.kb(*rows)
 

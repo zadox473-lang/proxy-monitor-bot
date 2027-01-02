@@ -39,6 +39,12 @@ CREATE TABLE IF NOT EXISTS proxies(
   latency REAL, last_check INTEGER, last_error TEXT
 );
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS events(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, target_id INTEGER, owner_id INTEGER,
+  platform TEXT, ttype TEXT, value TEXT, display_name TEXT,
+  event TEXT, duration INTEGER, source TEXT, detail TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_events_owner ON events(owner_id, platform, ts);
 """
 
 

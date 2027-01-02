@@ -750,9 +750,17 @@ def build(db: DB, engine: Engine) -> tuple[Bot, Dispatcher]:
     dp.include_router(usercustom_mod.router)
     from . import profilebot as profilebot_mod
     dp.include_router(profilebot_mod.router)
+    from . import pipeline as pipeline_mod
+    dp.include_router(pipeline_mod.router)
+    from . import history as history_mod
+    dp.include_router(history_mod.router)
+    from . import user360 as user360_mod
+    dp.include_router(user360_mod.router)
     from . import audit as audit_mod
     dp.include_router(audit_mod.router)
     dp.include_router(feed_mod.router)
+    from . import killswitch as killswitch_mod
+    dp.include_router(killswitch_mod.router)
     dp.include_router(bot_admin.router)   # must come first (main router has a catch-all)
     dp.include_router(router)
     engine.on_event = on_event

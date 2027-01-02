@@ -23,6 +23,25 @@ def now() -> float:
     return time.time()
 
 
+def is_internal_url(url: str) -> bool:
+    """True when the URL points at this machine or a private / link-local network (e.g. 127.0.0.1, 10.x, 192.168.x, 169.254.169.254 = cloud metadata).
+    Only the owner may point an API at such an address; a delegated admin may not (it would let them probe the server's own network)."""
+    import ipaddress
+    import socket
+    from urllib.parse import urlparse
+    host = (urlparse(str(url).replace("{username}", "x")).hostname or "").lower()
+    if not host or host in ("localhost", "metadata.google.internal") or host.endswith((".local", ".internal")):
+        return True
+    try:
+        addrs = {ipaddress.ip_address(host)}
+    except ValueError:
+        try:
+            addrs = {ipaddress.ip_address(a[4][0]) for a in socket.getaddrinfo(host, None)}
+        except OSError:
+            return False                                           # unknown name: the API test will report it
+    return any(a.is_private or a.is_loopback or a.is_link_local or a.is_reserved or a.is_multicast or a.is_unspecified for a in addrs)
+
+
 def esc(v) -> str:
     return html.escape("" if v is None else str(v), quote=False)
 

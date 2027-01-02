@@ -17,6 +17,10 @@ from typing import Any
 
 SC_BASE = "https://www.socialcrawl.dev"
 HD_IG_PROFILE = "https://api.hasdata.com/scrape/instagram/profile"
+APIFY_RUN = "https://api.apify.com/v2/actors/instagram-data-api~instagram-profile-scraper/run-sync-get-dataset-items"
+IG_WEB_PROFILE = "https://i.instagram.com/api/v1/users/web_profile_info/"
+IG_APP_ID = "936619743392459"
+UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
 
 
 @dataclass
@@ -49,6 +53,19 @@ class Http:
         except Exception as e:  # transport-level: timeout, DNS, proxy, TLS ...
             return Resp(0, None, "", f"transport: {type(e).__name__}: {str(e)[:150]}")
 
+
+    async def post_json(self, url, body, headers=None, proxy=None, timeout=60) -> Resp:
+        import httpx
+        try:
+            async with httpx.AsyncClient(proxy=proxy, timeout=timeout, follow_redirects=False) as c:
+                r = await c.post(url, json=body, headers=headers)
+            try:
+                data = r.json()
+            except Exception:
+                data = None
+            return Resp(r.status_code, data, r.text[:1500], None)
+        except Exception as e:
+            return Resp(0, None, "", f"transport: {type(e).__name__}: {str(e)[:150]}")
 
     async def get_bytes(self, url: str, timeout: int = 10, max_bytes: int = 3_000_000) -> bytes | None:
         import httpx
@@ -121,7 +138,7 @@ def normalize_profile(d: Any) -> dict:
         "username": deep_find(d, "username", "handle", "user_name"),
         "full_name": deep_find(d, "full_name", "fullname", "display_name", "nickname", "name"),
         "followers": _num(deep_find(d, "followers", "follower_count", "followers_count")),
-        "following": _num(deep_find(d, "following", "following_count", "followings")),
+        "following": _num(deep_find(d, "following", "following_count", "followings", "follows_count")),
         "posts": _num(deep_find(d, "posts", "posts_count", "media_count", "videos", "video_count")),
         "likes": _num(deep_find(d, "likes_count", "heart_count")),
         "private": _bool(deep_find(d, "private", "is_private")),
@@ -294,6 +311,64 @@ async def hasdata_ig(key: str, handle: str) -> Outcome:
     return Outcome("error", "hasdata", detail=f"HTTP {r.status}")
 
 
+# ---------------------------------------------------------------- Apify (last-resort confirmation)
+async def apify_ig(key: str, handle: str) -> Outcome:
+    """Apify instagram-profile-scraper (sync run). The token goes in a header, never in the URL, so it cannot show up in logs."""
+    r = await http.post_json(APIFY_RUN, {"usernames": [handle]}, headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"}, timeout=150)
+    if r.error:
+        return Outcome("error", "apify", detail=r.error)
+    if r.status in (401, 403):
+        return Outcome("error", "apify", detail=f"token rejected (HTTP {r.status})")
+    if r.status == 402:
+        return Outcome("error", "apify", detail="no Apify credits left (HTTP 402)")
+    if r.status == 429:
+        return Outcome("error", "apify", detail="rate limited (HTTP 429)")
+    if r.status in (200, 201) and isinstance(r.data, list):
+        items = [x for x in r.data if isinstance(x, dict)]
+        good = [x for x in items if not x.get("error") and (x.get("username") or x.get("userName") or x.get("fullName") or x.get("full_name"))]
+        if good:
+            prof = normalize_profile(good[0])
+            prof["username"] = prof.get("username") or handle
+            return Outcome("ok", "apify", prof)
+        if not items:
+            return Outcome("gone", "apify", detail="Apify returned no profile for this username")
+        txt = " ".join(str(x.get("error") or x.get("errorDescription") or "") for x in items).lower()
+        if any(w in txt for w in ("not found", "does not exist", "doesn't exist", "unavailable", "no profile")):
+            return Outcome("gone", "apify", detail="Apify: " + txt[:120])
+        return Outcome("error", "apify", detail="Apify answered without a profile: " + txt[:120])
+    return Outcome("error", "apify", detail=f"HTTP {r.status}: {r.text[:100]}")
+
+
+# ---------------------------------------------------------------- Instagram through your proxies (first, free step)
+def _ig_web_user(d: dict) -> dict:
+    return {"username": d.get("username"), "full_name": d.get("full_name"),
+            "followers": _num((d.get("edge_followed_by") or {}).get("count")), "following": _num((d.get("edge_follow") or {}).get("count")),
+            "posts": _num((d.get("edge_owner_to_timeline_media") or {}).get("count")), "private": _bool(d.get("is_private")),
+            "verified": _bool(d.get("is_verified")), "bio": d.get("biography"), "avatar": d.get("profile_pic_url_hd") or d.get("profile_pic_url")}
+
+
+async def ig_via_proxy(username: str, proxy: str) -> Outcome:
+    """One look at Instagram's public web profile endpoint through ONE proxy.
+    ok = profile returned.  suspect = Instagram answered 'no such user' (still needs the other steps).
+    error = the proxy / Instagram blocked us (never counted against the account)."""
+    r = await http.get(IG_WEB_PROFILE, params={"username": username}, proxy=proxy, timeout=15,
+                       headers={"x-ig-app-id": IG_APP_ID, "User-Agent": UA, "Accept": "*/*", "Accept-Language": "en-US,en;q=0.9"})
+    if r.error:
+        return Outcome("error", "proxy_check", detail=r.error)
+    if r.status == 200 and isinstance(r.data, dict):
+        user = (r.data.get("data") or {}).get("user") if isinstance(r.data.get("data"), dict) else None
+        if isinstance(user, dict) and user.get("username"):
+            return Outcome("ok", "proxy_check", _ig_web_user(user))
+        if str(r.data.get("status", "")).lower() == "ok" and isinstance(r.data.get("data"), dict) and user is None:
+            return Outcome("suspect", "proxy_check", detail="Instagram returned no user")
+        return Outcome("error", "proxy_check", detail="unexpected answer (HTTP 200)")
+    if r.status == 404:
+        return Outcome("suspect", "proxy_check", detail="HTTP 404")
+    if r.status in (301, 302, 303, 307, 308, 401, 403, 429):
+        return Outcome("error", "proxy_check", detail=f"blocked by Instagram (HTTP {r.status})")
+    return Outcome("error", "proxy_check", detail=f"HTTP {r.status}")
+
+
 # ---------------------------------------------------------------- key tests (used by admin panel BEFORE saving)
 async def test_key(name: str, key: str) -> tuple[bool, str]:
     key = key.strip()
@@ -314,6 +389,9 @@ async def test_key(name: str, key: str) -> tuple[bool, str]:
     if name == "hasdata":
         o = await hasdata_ig(key, "instagram")
         return (True, "Key works ✅ (used ~10 credits)") if o.kind == "ok" else (False, o.detail or "failed")
+    if name == "apify":
+        o = await apify_ig(key, "instagram")
+        return (True, f"Token works ✅ (one small Apify run, {o.data.get('followers')} followers)") if o.kind == "ok" else (False, o.detail or "failed")
     return False, "Unknown provider"
 
 

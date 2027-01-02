@@ -67,11 +67,11 @@ def test_engine_verify_prefers_bot_then_api():
     t = run(db.one("SELECT * FROM targets WHERE id=?", (tid,)))
     async def api(u): return Outcome("ok", "private_api", {"verified": False, "followers": 735621})
     eng.fetch_profile = api                                                                    # the API wrongly says "not verified"
-    async def good(ub, d, u, wait=60): return Outcome("ok", "profilebot", {"verified": True, "followers": 735440})
+    async def good(ub, d, u, wait=60, **kw): return Outcome("ok", "profilebot", {"verified": True, "followers": 735440})
     PB_real = PB.probe; PB.probe = good
     try:
         o = run(eng.run_check(t)); assert o.source == "profilebot" and o.data["verified"] is True
-        async def bad(ub, d, u, wait=60): return Outcome("error", "profilebot", detail="Failed: 400")
+        async def bad(ub, d, u, wait=60, **kw): return Outcome("error", "profilebot", detail="Failed: 400")
         PB.probe = bad
         o = run(eng.run_check(t)); assert o.source == "private_api" and o.data["verified"] is False       # bot failed -> API as before
         run(db.sset("profile_bot_on", "0")); PB.probe = good

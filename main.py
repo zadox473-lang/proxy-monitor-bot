@@ -19,6 +19,8 @@ from app.scheduler import Scheduler
 from app.userbot import Userbot
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+for _noisy in ("httpx", "httpcore"):                     # their INFO lines print full request URLs (API URLs, usernames) into the log
+    logging.getLogger(_noisy).setLevel(logging.WARNING)
 log = logging.getLogger("main")
 
 

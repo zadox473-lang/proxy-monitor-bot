@@ -38,7 +38,7 @@ PERMS = {
     "maint": ("🛠 Maintenance mode", ("ad:mt",)),
 }
 ALLT_KEY = "admin_alltargets"          # JSON list of admin ids the owner allowed to see / manage ALL targets
-OWNER_ONLY = ("ad:pl", "ad:pm", "ad:bk", "ad:bc", "ad:tw", "ad:fj", "ad:au", "ad:ap", "ta:")      # never shown to admins
+OWNER_ONLY = ("ad:pl", "ad:pm", "ad:bk", "ad:bc", "ad:tw", "ad:fj", "ad:au", "ad:ap", "ad:pp", "ad:ks", "ta:")      # never shown to admins
 CMD = {"storybot": "storybot", "setfeed": "feed"}
 _PFX = sorted(((p, k) for k, (_, ps) in PERMS.items() for p in ps), key=lambda x: -len(x[0]))
 
